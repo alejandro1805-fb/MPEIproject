@@ -9,6 +9,21 @@
   *                   - Recorre un polígono regular N lados, L cm, V vueltas
   *                   - Pantalla OLED 1.3" SPI (SH1106) con un personaje
   *                     animado que reacciona a lo que hace el carro
+  *                   - Sensor de color TCS3200 (pulsos contados con la
+  *                     interrupción EXTI en PA11): detecta el color de la
+  *                     pelota y lo envía a la base de datos
+  *                   - Dos brazos con servomotores (PWM de 50 Hz con TIM2)
+  *                     para agarrar la pelota
+  *                   - IMU MPU-6050 (giroscopio por I2C) para girar exacto
+  *                   - MISIÓN AUTÓNOMA (MODO 11): recorre la zona en
+  *                     zig-zag con los brazos en "embudo", atrapa la pelota
+  *                     del color indicado, cruza el túnel y la entrega
+  *                   - MISIÓN MANUAL (MODO 6): se maneja todo por Bluetooth,
+  *                     incluidos los brazos
+  *                   - LED RGB con el color de la pelota que se busca
+  *                     (PWM por software con la interrupción del TIM1)
+  *                   - El WiFi es opcional: si el ESP8266 no está o no
+  *                     conecta, el carro funciona igual
   *                   - Control por Bluetooth HC-05 (USART1 con interrupción)
   *                   - WiFi ESP8266 (USART2 con interrupción): envía batería,
   *                     temperatura, distancia, alertas de ruedas, color de
@@ -66,12 +81,35 @@ typedef struct
        interrupción). Frena solo si hay un obstáculo a 10 cm o menos.
    7 = PRUEBA WIFI: no mueve motores. La pantalla muestra el estado del
        ESP8266 y cuántos envíos a Node-RED salieron bien o mal.
+   8 = CALIBRAR COLOR: no mueve motores. La pantalla muestra lo que lee
+       el sensor TCS3200 (R, G, B, sin filtro) y el color que detecta.
+   9 = BUSCAR PELOTA: le escribes un color por Bluetooth (por ejemplo
+       "rojo") con una app de terminal, y el carro explora hasta
+       encontrar una pelota de ese color. Al encontrarla la agarra con
+       los brazos. También envía datos por WiFi.
+  10 = PROBAR BRAZOS: no mueve las ruedas. Abre y cierra los brazos cada
+       3 s y la pantalla muestra los ángulos (para ajustarlos).
+  11 = MISIÓN AUTÓNOMA: calibra el IMU, avanza DERECHO buscando las
+       pelotas (carriles: centro, izquierda, derecha...) con los brazos
+       en "embudo", atrapa la de COLOR_OBJETIVO, va a la DERECHA hasta el
+       muro, encuentra el hueco del túnel con el ultrasónico, lo cruza,
+       busca la canasta (arriba o abajo) y suelta la pelota.
+       (La MISIÓN MANUAL es el MODO 6: todo con la app "Arduino Car".)
+  12 = PROBAR IMU: no mueve las ruedas. Muestra hacia dónde mira el carro
+       (en grados). Gíralo a mano para comprobar que funciona.
 
-   En los modos 0, 3, 4 y 6 el carro también envía los datos por WiFi
+   En los modos 0, 3, 4, 6 y 9 el carro también envía los datos por WiFi
    cada PERIODO_ENVIO_MS (si WIFI_ACTIVO = 1).
    ===================================================================== */
 
-#define MODO                   4
+#define MODO                   6
+
+/* El MODO 11 es grande: sin optimizacion no cabe en los 32 KB del chip.
+   En CubeIDE: clic derecho al proyecto > Properties > C/C++ Build >
+   Settings > MCU GCC Compiler > Optimization > "Optimize for size (-Os)". */
+#if (MODO == 11) && !defined(__OPTIMIZE__)
+#error "MODO 11 necesita optimizacion -Os (ver comentario arriba de esta linea)"
+#endif
 
 /* =====================================================================
    PARÁMETROS DEL RECORRIDO  (CAMBIAR AQUÍ)
@@ -170,7 +208,8 @@ typedef struct
      F adelante   B atrás   L izquierda   R derecha   S parar
      Q adelante-izq   E adelante-der   Z atrás-izq   C atrás-der
      X sube velocidad   Y baja velocidad
-     (luces M/m N/n, servos J/K, T y D se ignoran)
+     M o N cerrar brazos    m o n abrir brazos  (botones de las luces)
+     (servos J/K, T y D se ignoran)
    ===================================================================== */
 
 #define BT_BAUDIOS             9600     /* Velocidad por defecto del HC-05 */
@@ -206,11 +245,144 @@ typedef struct
 #define ESP_BUFFER             512      /* Bytes guardados por la interrupción */
 
 /* Datos de la misión que se guardan en la base de datos.
-   Cuando agreguen el sensor de color, asignen la variable color_pelota
-   con el color detectado (máx. 20 letras).
    estado_carro solo puede ser "buscar_pelota" o "buscar_canasta".      */
-#define COLOR_PELOTA           "rojo"
 #define ESTADO_INICIAL         "buscar_pelota"
+
+/* =====================================================================
+   BRAZOS: 2 SERVOMOTORES (SG90 o similares) CON CUCHARAS
+   Ángulos de 0 a 180. Ajústalos con el MODO 10 según cómo quedaron
+   montados. Como los servos van uno frente al otro, normalmente un
+   brazo cierra subiendo el ángulo y el otro bajándolo.
+   ===================================================================== */
+
+#define BRAZO_IZQ_ABIERTO      0        /* Ángulo del brazo izquierdo abierto */
+#define BRAZO_IZQ_CERRADO      20       /* ...y cerrado (sosteniendo pelota)  */
+#define BRAZO_DER_ABIERTO      110
+#define BRAZO_DER_CERRADO      90
+#define BRAZOS_VELOCIDAD       120      /* Grados por segundo (suave)         */
+#define BRAZOS_PRUEBA          0        /* MODO 10: 2 = quieto en ABIERTO (para montar
+                                           las cucharas), 0 = abrir/cerrar cada 3 s,
+                                           1 = barrido de 0 a 180              */
+#define BARRIDO_PAUSA_MS       2000     /* Tiempo quieto en cada ángulo        */
+
+/* Pulso del servo: 0° = SERVO_PULSO_MIN_US, 180° = SERVO_PULSO_MAX_US.
+   Si el servo zumba en los extremos, usa 1000 y 2000.                  */
+#define SERVO_PULSO_MIN_US     500
+#define SERVO_PULSO_MAX_US     2500
+#define SERVO_PERIODO_US       20000    /* 50 Hz                              */
+
+/* =====================================================================
+   SENSOR DE COLOR TCS3200
+   El sensor entrega una onda cuadrada: más luz de un color = más rápida.
+   Una INTERRUPCIÓN (EXTI en PA11) cuenta cada pulso mientras S2/S3 eligen
+   el filtro: rojo, verde, azul o sin filtro.
+   Conexión de escala: S0 -> GND y S1 -> 5 V (2 %), para que la señal
+   sea lenta y la interrupción no ocupe al micro.
+   ===================================================================== */
+
+#define COLOR_ACTIVO           1        /* 0 = sin sensor de color          */
+#define COLOR_SIN_SENSOR       "rojo"   /* Color fijo si COLOR_ACTIVO = 0   */
+
+#define COLOR_VENTANA_US       50000    /* Tiempo que se cuenta cada filtro */
+#define COLOR_ESTABLE          3        /* Lecturas iguales seguidas para
+                                           aceptar un color nuevo           */
+
+/* CALIBRACIÓN (con el MODO 8, a la distancia a la que verá la pelota):
+   - Pon algo NEGRO frente al sensor y copia los números R, G y B.
+   - Pon algo BLANCO (una hoja) y copia los números R, G y B.            */
+#define NEGRO_R                165
+#define NEGRO_G                142
+#define NEGRO_B                150
+#define BLANCO_R               200
+#define BLANCO_G               170
+#define BLANCO_B               189
+
+/* =====================================================================
+   BÚSQUEDA DE LA PELOTA (MODO 9)
+   El carro avanza explorando. Cuando el ultrasónico ve algo a menos de
+   DIST_DETECTAR_CM se acerca despacio hasta DIST_LEER_CM, lee el color
+   y, si no es el que buscas, retrocede, gira y sigue buscando.
+   ===================================================================== */
+
+#define VEL_BUSQUEDA           45       /* % PWM explorando                 */
+#define VEL_ACERCAR            33       /* % PWM acercándose a un objeto    */
+#define DIST_DETECTAR_CM       25       /* Ve algo más cerca -> se acerca   */
+#define DIST_LEER_CM           4        /* Distancia a la que lee el color.
+                                           Ajústala según dónde quedó el
+                                           sensor de color en el carro.    */
+#define TRAMO_BUSQUEDA_CM      80       /* Avanza esto y cambia de rumbo    */
+#define RETROCESO_CM           12       /* Retrocede esto si no es la pelota */
+#define GIRO_MIN_GRADOS        90       /* Giro al azar entre MIN y MAX     */
+#define GIRO_MAX_GRADOS        180
+#define LECTURAS_COLOR         3        /* Lecturas de color para decidir   */
+#define LECTURAS_MISION        2        /* MODO 11: lecturas para confirmar  */
+
+/* =====================================================================
+   MISIÓN COMPLETA (MODO 11)   -- AJUSTAR EN LA PISTA --
+   Ángulos en grados respecto a hacia dónde miraba el carro al arrancar:
+   0 = al frente, positivo = izquierda, negativo = derecha.
+   ===================================================================== */
+
+#define COLOR_OBJETIVO         "azul"   /* rojo, naranja, amarillo, verde,
+                                           azul, morado, blanco o negro  */
+
+/* 1) Zona de las pelotas (medidas desde donde arranca el carro).
+      El carro la recorre en carriles de ida y vuelta (zig-zag), con los
+      brazos abiertos en "V" para que la pelota entre al embudo y pase
+      frente al sensor de color.                                         */
+#define ZONA_INICIO_CM         0        /* Distancia del inicio a la zona   */
+#define ZONA_LARGO_CM          200      /* Máximo hacia el frente (no se sabe
+                                           dónde están: frena antes si ve
+                                           una pared a PARED_CM)           */
+#define ZONA_ANCHO_CM          45       /* Ancho total (mitad a cada lado)  */
+#define CARRIL_CM              13       /* Separación entre carriles: un
+                                           poco menos que la boca del
+                                           embudo                          */
+#define PARED_CM               10       /* Frena si ve algo a esta distancia */
+#define RETROCESO_PELOTA_CM    15       /* Si no es la pelota, se echa atrás */
+/* Detección de "algo adelante": si la luz que ve el sensor (sin filtro)
+   cambia más de este % de golpe, frena ANTES de chocar la pelota y se
+   acerca despacio a leer el color. 0 = desactivado.                   */
+#define UMBRAL_PRESENCIA_PCT   15
+#define ACERCAR_CM             5        /* Cuánto se acerca despacio a leer */
+#define VEL_ACERCAR_MIS        31       /* % PWM al acercarse (muy lento)   */
+
+/* 2) Túnel: un muro A LA DERECHA de las pelotas con el hueco más o
+      menos en el centro. Con la pelota, el carro gira a la derecha,
+      avanza hasta el muro, lo barre con el ultrasónico para encontrar
+      el hueco, se pone frente a él y lo cruza.                         */
+#define TUNEL_RUMBO            -90      /* Hacia dónde está el muro (-90 = derecha) */
+#define TUNEL_MAX_CM           300      /* Máximo que avanza buscando el muro */
+#define TUNEL_ACERCAR_CM       25       /* Se detiene a esta distancia del muro */
+#define TUNEL_BARRIDO          70       /* Barre ±70° frente al muro          */
+#define TUNEL_MARGEN_CM        25       /* "Hueco" = esto más lejos que el muro */
+#define TUNEL_LARGO_CM         60       /* Largo del túnel + un poco para salir */
+
+/* 3) Canasta: al salir del túnel puede estar arriba-derecha (1) o
+      abajo-derecha (2).
+      CANASTA = 0: la busca sola (barre y va al objeto más cercano)
+      CANASTA = 1: va hacia la izquierda del carro (arriba en el dibujo)
+      CANASTA = 2: va hacia la derecha del carro (abajo en el dibujo)   */
+#define CANASTA                0
+#define CANASTA_ANGULO         45       /* Para 1 y 2: cuánto gira          */
+#define CANASTA_BARRIDO        80       /* Para 0: barre ±80°               */
+#define CANASTA_MAX_CM         200      /* Más lejos que esto no es la canasta */
+#define ENTREGA_PARAR_CM       8        /* Suelta la pelota a esta distancia */
+#define VEL_ZIGZAG             33       /* % PWM recorriendo la zona (lento
+                                           para que el sensor alcance a leer) */
+
+/* Movimiento con el IMU */
+#define VEL_MISION             45       /* % PWM avanzando                  */
+#define VEL_BARRIDO            36       /* % PWM girando mientras mide      */
+#define VEL_GIRO_LENTO         36       /* % PWM al llegar al ángulo        */
+#define KP_RUMBO               2.0f     /* Corrección por grado de desvío   */
+#define TOLERANCIA_GIRO        3.0f     /* Grados de error aceptados        */
+#define DEPURAR_MISION         1        /* 1 = muestra ángulo (A) y fallos del IMU (F) */
+
+/* Umbrales para decidir el color (escala 0-255 después de calibrar) */
+#define UMBRAL_OSCURO          45       /* Más oscuro que esto = "negro"    */
+#define UMBRAL_SATURACION      25       /* % de color mínimo; menos = blanco/gris */
+#define UMBRAL_CLARO           170      /* Sin color y más claro = "blanco" */
 
 #define CANAL_BATERIA          8        /* PB0 = ADC1_IN8                 */
 #define CANAL_LM35             9        /* PB1 = ADC1_IN9                 */
@@ -247,7 +419,6 @@ typedef struct
 #define OLED_SH1106            1
 /* 1 = girar la imagen 180° (si la pantalla queda de cabeza en el carro) */
 #define OLED_VOLTEAR           0
-#define TIM2_PERIODO           60000U   /* TIM2 cuenta 0..59999 us        */
 
 /* =====================================================================
    PINES
@@ -296,6 +467,33 @@ typedef struct
 #define ESP_TX_PIN    GPIO_PIN_2        /* PA2 -> RX del ESP8266 */
 #define ESP_RX_PIN    GPIO_PIN_3        /* PA3 <- TX del ESP8266 */
 
+/* Sensor de color TCS3200 */
+#define COLOR_S2_PORT GPIOB
+#define COLOR_S2_PIN  GPIO_PIN_9        /* S2  */
+#define COLOR_S3_PORT GPIOB
+#define COLOR_S3_PIN  GPIO_PIN_5        /* S3  */
+#define COLOR_OUT_PORT GPIOA
+#define COLOR_OUT_PIN GPIO_PIN_11       /* OUT -> PA11 (interrupción EXTI11).
+                                           ¡CAMBIÓ! Antes era PA12, pero la
+                                           Blue Pill tiene una resistencia
+                                           de USB en PA12 que no deja bajar
+                                           la señal del sensor.             */
+
+/* Servos de los brazos (TIM2 con remapeo parcial 1) */
+#define SERVO_IZQ_PORT GPIOA
+#define SERVO_IZQ_PIN GPIO_PIN_15       /* TIM2_CH1 -> señal brazo izquierdo */
+#define SERVO_DER_PORT GPIOB
+#define SERVO_DER_PIN GPIO_PIN_3        /* TIM2_CH2 -> señal brazo derecho   */
+
+/* IMU MPU-6050 (I2C por software) */
+#define IMU_SCL_PORT  GPIOB
+#define IMU_SCL_PIN   GPIO_PIN_4        /* SCL */
+#define IMU_SDA_PORT  GPIOA
+#define IMU_SDA_PIN   GPIO_PIN_12       /* SDA */
+#define IMU_DIRECCION 0x68              /* AD0 a GND o sin conectar        */
+/* Si al girar el carro a la IZQUIERDA el ángulo BAJA, ponlo en 1 */
+#define IMU_INVERTIR  0
+
 /* Pantalla OLED 1.3" SPI de 7 pines (SPI por software) */
 #define OLED_PORT     GPIOB
 #define OLED_CS       GPIO_PIN_8        /* CS   */
@@ -304,11 +502,21 @@ typedef struct
 #define OLED_DC       GPIO_PIN_14       /* DC   */
 #define OLED_MOSI     GPIO_PIN_15       /* MOSI */
 
-/* LED de la Blue Pill (activo en bajo) */
+/* LED RGB de ánodo común: el ánodo (pata larga) a 3.3 V y cada color con
+   su resistencia a un pin. El pin en BAJO enciende ese color.
+   PC13 es también el LED de la placa: se encenderá junto con el azul,
+   así que ese LED ya no se usa como indicador.                         */
+#define RGB_PORT      GPIOC
+#define RGB_R_PIN     GPIO_PIN_14       /* Rojo  */
+#define RGB_G_PIN     GPIO_PIN_15       /* Verde */
+#define RGB_B_PIN     GPIO_PIN_13       /* Azul (y LED de la placa) */
+
+/* El antiguo LED indicador de la placa ya no se usa */
 #define LED_PORT      GPIOC
 #define LED_PIN       GPIO_PIN_13
-#define LED_ON()      HAL_GPIO_WritePin(LED_PORT, LED_PIN, GPIO_PIN_RESET)
-#define LED_OFF()     HAL_GPIO_WritePin(LED_PORT, LED_PIN, GPIO_PIN_SET)
+#define LED_ON()      ((void)0)
+#define LED_OFF()     ((void)0)
+#define LED_CAMBIAR() ((void)0)
 
 /* Validación de parámetros en compilación */
 #if (NUM_LADOS < 3) || (NUM_LADOS > 6)
@@ -319,8 +527,23 @@ typedef struct
 #error "NUM_VUELTAS debe ser 1 o más"
 #endif
 
-#if (MODO < 0) || (MODO > 7)
-#error "MODO debe ser 0, 1, 2, 3, 4, 5, 6 o 7"
+#if (MODO < 0) || (MODO > 12)
+#error "MODO debe ser de 0 a 12"
+#endif
+
+#if (MODO == 11) && (COLOR_ACTIVO == 0)
+#error "El MODO 11 necesita COLOR_ACTIVO = 1"
+#endif
+
+/* El IMU solo se usa en la misión y en su prueba */
+#define USA_IMU   ((MODO == 11) || (MODO == 12))
+
+#if (MODO == 9) && (COLOR_ACTIVO == 0)
+#error "El MODO 9 necesita COLOR_ACTIVO = 1"
+#endif
+
+#if (MODO == 8) && (COLOR_ACTIVO == 0)
+#error "El MODO 8 necesita COLOR_ACTIVO = 1"
 #endif
 
 #if (MODO == 7) && (WIFI_ACTIVO == 0)
@@ -381,8 +604,39 @@ volatile uint16_t esp_cola   = 0;
 /* Estado que se envía a la base de datos */
 volatile uint8_t  hay_obstaculo = 0;
 volatile uint8_t  alerta_llantas = 0;   /* 0 ninguna, 1 izq, 2 der, 3 ambas */
-const char       *color_pelota  = COLOR_PELOTA;
+#if COLOR_ACTIVO
+const char       *color_pelota  = "ninguno";   /* Lo actualiza el sensor */
+#else
+const char       *color_pelota  = COLOR_SIN_SENSOR;
+#endif
+
+/* Lecturas del sensor de color (visibles en Live Expressions) */
+volatile uint16_t color_crudo[4] = {0, 0, 0, 0}; /* R, G, B, sin filtro    */
+volatile int16_t  color_rgb[3]   = {0, 0, 0};    /* Calibrado 0-255        */
+volatile uint32_t t_color_cambio = 0;            /* Cuándo cambió el color */
+const char       *color_leido    = "ninguno";    /* Lo que ve el sensor    */
+const char       *color_instante = "ninguno";    /* Última lectura suelta  */
+volatile uint8_t  color_ciclos   = 0;            /* Lecturas completas     */
+volatile uint32_t color_pulsos   = 0;            /* Los cuenta la interrupción */
+const char       *mensaje_fijo   = NULL;         /* Texto abajo de la cara */
 const char       *estado_carro  = ESTADO_INICIAL;
+
+/* Brazos */
+volatile int16_t  brazo_izq      = BRAZO_IZQ_ABIERTO;  /* Ángulo actual    */
+volatile int16_t  brazo_der      = BRAZO_DER_ABIERTO;
+volatile int16_t  brazo_izq_meta = BRAZO_IZQ_ABIERTO;  /* Ángulo objetivo  */
+volatile int16_t  brazo_der_meta = BRAZO_DER_ABIERTO;
+volatile uint8_t  brazos_cerrados = 0;
+
+/* IMU */
+volatile float    imu_angulo  = 0.0f;   /* Grados: + izquierda, - derecha  */
+volatile uint32_t imu_fallos  = 0;      /* Lecturas del IMU que fallaron   */
+volatile uint8_t  imu_ok      = 0;
+volatile uint8_t  imu_id      = 0;      /* WHO_AM_I (0x68 en el MPU-6050)  */
+
+/* LED RGB: brillo de cada color de 0 a 10 (lo usa la interrupción) */
+volatile uint8_t  rgb_r = 0, rgb_g = 0, rgb_b = 0;
+volatile uint8_t  rgb_parpadeo = 0;     /* 1 = parpadea (tiene la pelota) */
 
 /* Para la carita de la OLED */
 volatile char     movimiento       = 'S';  /* F, B, L, R o S (quieto)      */
@@ -436,6 +690,16 @@ static void  Pantalla_Actualizar(void);
 
 __attribute__((unused)) static void WiFi_Iniciar(void);
 static void  WiFi_Tarea(void);
+__attribute__((unused)) static void Color_Iniciar(void);
+static void  Color_Tarea(void);
+static void  Tareas_Fondo(void);
+static void  Brazos_Iniciar(void);
+__attribute__((unused)) static void Brazos_Abrir(void);
+__attribute__((unused)) static void Brazos_Cerrar(void);
+static void  Brazos_Tarea(void);
+static void  IMU_Tarea(void);
+static void  RGB_Iniciar(void);
+static void  RGB_Color(const char *nombre);
 
 static void Iniciar_Acumulado(Acumulado *acc, float exceso_inicial);
 static uint32_t Calcular_Objetivo(float ideal, uint32_t real, float exceso);
@@ -457,10 +721,17 @@ static uint32_t Probar_Motor(uint8_t motor, Sentido s, uint32_t ms);
 static void Prueba_Hardware(void);
 #endif
 
-#if (MODO == 6)
+#if (MODO == 6) || (MODO == 9)
 static void    BT_Iniciar(void);
 static int     BT_Leer(void);
 static void    BT_Enviar_Texto(const char *s);
+#endif
+
+#if (MODO == 9)
+static void    Modo_Buscar(void);
+#endif
+
+#if (MODO == 6)
 static uint8_t Es_Adelante(char m);
 static void    BT_Guardar_Distancia(void);
 static void    BT_Aplicar(char m);
@@ -499,30 +770,28 @@ static uint32_t Micros(void)
 
 static uint32_t Medir_Distancia_cm(void)
 {
-  __HAL_TIM_SET_COUNTER(&htim2, 0);
+  uint32_t t0;
+
+  /* Pulso TRIGGER de 10 us. Se mide el tiempo con Micros() (SysTick),
+     así el TIM2 queda libre para el PWM de los brazos.                 */
   HAL_GPIO_WritePin(TRIG_PORT, TRIG_PIN, GPIO_PIN_SET);
-  while (__HAL_TIM_GET_COUNTER(&htim2) < 10) { }
+  t0 = Micros();
+  while ((Micros() - t0) < 10) { }
   HAL_GPIO_WritePin(TRIG_PORT, TRIG_PIN, GPIO_PIN_RESET);
 
-  __HAL_TIM_SET_COUNTER(&htim2, 0);
+  t0 = Micros();
   while (HAL_GPIO_ReadPin(ECHO_PORT, ECHO_PIN) == GPIO_PIN_RESET)
   {
-    if (__HAL_TIM_GET_COUNTER(&htim2) > TIMEOUT_ECHO)
-    {
-      return 999;
-    }
+    if ((Micros() - t0) > TIMEOUT_ECHO) return 999;
   }
 
-  __HAL_TIM_SET_COUNTER(&htim2, 0);
+  t0 = Micros();
   while (HAL_GPIO_ReadPin(ECHO_PORT, ECHO_PIN) == GPIO_PIN_SET)
   {
-    if (__HAL_TIM_GET_COUNTER(&htim2) > TIMEOUT_ECHO)
-    {
-      return 999;
-    }
+    if ((Micros() - t0) > TIMEOUT_ECHO) return 999;
   }
 
-  return __HAL_TIM_GET_COUNTER(&htim2) / 58;
+  return (Micros() - t0) / 58;
 }
 
 /* =====================================================================
@@ -1159,7 +1428,7 @@ static void OLED_Enviar(void)
   }
 }
 
-/* Modo texto (para los modos de prueba 1, 5 y 7): dos renglones */
+/* Modo texto (para los modos de prueba 1, 5, 7 y 8): hasta 4 renglones */
 static uint8_t oled_modo_texto = 0;
 
 static void Pantalla_Texto(uint8_t fila, const char *texto)
@@ -1172,8 +1441,8 @@ static void Pantalla_Texto(uint8_t fila, const char *texto)
     oled_modo_texto = 1;
   }
 
-  G_Rect(10, 24 + fila * 14, 108, 10, 0);
-  G_Texto_Centrado(25 + fila * 14, texto, 1);
+  G_Rect(2, 19 + fila * 11, OLED_ANCHO - 4, 10, 0);
+  G_Texto_Centrado(20 + fila * 11, texto, 1);
   OLED_Enviar();
 }
 
@@ -1346,7 +1615,7 @@ static void Pantalla_Actualizar(void)
   else if (mision_terminada)
   {
     e = CARA_FIESTA;
-    mensaje = "Mision completa!";
+    mensaje = (mensaje_fijo != NULL) ? mensaje_fijo : "Mision completa!";
   }
   else if (movimiento != 'S')
   {
@@ -1373,6 +1642,7 @@ static void Pantalla_Actualizar(void)
   if ((e == CARA_NORMAL) || (e == CARA_FELIZ))
   {
     parpadeo = ((ahora % 3500) < 150) ? 1 : 0;
+    if (mensaje_fijo != NULL) mensaje = mensaje_fijo;
   }
 
   G_Limpiar();
@@ -1386,6 +1656,46 @@ static void Pantalla_Actualizar(void)
 
   /* Ícono WiFi (solo en los modos que lo usan) */
   if (wifi_en_uso) Dibujar_WiFi(20, 1, wifi_ok ? 1 : 2);
+
+#if COLOR_ACTIVO
+  /* Durante 2.5 s después de detectar un color nuevo, lo dice abajo */
+  {
+    static char texto_color[24];
+    if ((mensaje == NULL) && (t_color_cambio != 0) &&
+        ((ahora - t_color_cambio) < 2500) &&
+        (strcmp(color_leido, "negro")  != 0) &&
+        (strcmp(color_leido, "gris")   != 0) &&
+        (strcmp(color_leido, "blanco") != 0))
+    {
+      char *q = texto_color;
+      q = Agregar_Texto(q, "Veo ");
+      q = Agregar_Texto(q, color_leido);
+      q = Agregar_Texto(q, "!");
+      *q = '\0';
+      mensaje = texto_color;
+    }
+  }
+#endif
+
+#if (MODO == 11) && DEPURAR_MISION
+  /* Arriba a la derecha: ángulo del IMU y lecturas fallidas */
+  {
+    char  t[12];
+    char *q = t;
+    int32_t a = (int32_t)imu_angulo;
+    q = Agregar_Texto(q, "A");
+    if (a < 0) { *q++ = '-'; a = -a; }
+    q = Agregar_Numero(q, (uint32_t)a);
+    *q = '\0';
+    G_Rect(86, 0, 42, 18, 0);
+    G_Texto(88, 0, t, 1);
+    q = t;
+    q = Agregar_Texto(q, "F");
+    q = Agregar_Numero(q, imu_fallos);
+    *q = '\0';
+    G_Texto(88, 9, t, 1);
+  }
+#endif
 
   if (mensaje != NULL)
   {
@@ -1612,9 +1922,12 @@ static void WiFi_Tarea(void)
         w_intentos = 0;
         Pasar(W_ECO, "ATE0\r\n");             /* Sin eco de comandos */
       }
-      else if (t > 1000)
+      else if (t > ((w_intentos >= 3) ? 10000U : 1000U))
       {
-        if (++w_intentos >= 3) wifi_texto = "ESP no responde";
+        /* Sin respuesta: el carro sigue funcionando igual; solo se
+           vuelve a preguntar cada 10 s por si conectan el módulo.     */
+        if (w_intentos < 255) w_intentos++;
+        if (w_intentos >= 3) wifi_texto = "ESP no responde";
         Pasar(W_AT, "AT\r\n");
       }
       break;
@@ -1778,6 +2091,314 @@ static void WiFi_Tarea(void)   { }
 #endif /* WIFI_ACTIVO */
 
 /* =====================================================================
+   SENSOR DE COLOR TCS3200
+   S2 S3 eligen el filtro:  L L = rojo,  H H = verde,
+                            L H = azul,  H L = sin filtro (luz total)
+   La interrupción EXTI15_10 (al final del archivo) suma 1 a color_pulsos
+   en cada flanco de subida de OUT (PA11). Cada COLOR_VENTANA_US se mira
+   cuántos pulsos llegaron y se pasa al siguiente filtro. Al completar
+   los 4 se calcula el color.
+   ===================================================================== */
+
+#if COLOR_ACTIVO
+
+static uint8_t     c_iniciado     = 0;
+static uint8_t     c_filtro       = 0;      /* 0 R, 1 G, 2 B, 3 sin filtro */
+static uint8_t     c_contando     = 0;
+static uint32_t    c_t0           = 0;      /* en microsegundos            */
+static uint32_t    c_cnt0         = 0;
+static const char *c_candidato    = NULL;
+static uint8_t     c_repeticiones = 0;
+
+static void Color_Filtro(uint8_t f)
+{
+  HAL_GPIO_WritePin(COLOR_S2_PORT, COLOR_S2_PIN,
+                    ((f == 1) || (f == 3)) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(COLOR_S3_PORT, COLOR_S3_PIN,
+                    ((f == 1) || (f == 2)) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
+static void Color_Iniciar(void)
+{
+  GPIO_InitTypeDef g = {0};
+
+  /* PA11 con interrupción en cada flanco de subida */
+  g.Pin  = COLOR_OUT_PIN;
+  g.Mode = GPIO_MODE_IT_RISING;
+  g.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(COLOR_OUT_PORT, &g);
+
+  /* Prioridad más baja que UARTs y encoders */
+  HAL_NVIC_SetPriority(EXTI15_10_IRQn, 3, 0);
+  HAL_NVIC_EnableIRQ(EXTI15_10_IRQn);
+
+  c_filtro   = 0;
+  c_contando = 0;
+  Color_Filtro(0);
+  c_t0       = Micros();
+  c_iniciado = 1;
+}
+
+/* Lleva una lectura cruda a 0-255 con la calibración negro/blanco */
+static int16_t Color_Escala(uint16_t v, int negro, int blanco)
+{
+  long x;
+
+  if (blanco <= negro) return 0;
+  x = ((long)v - negro) * 255L / (blanco - negro);
+  if (x < 0)   x = 0;
+  if (x > 255) x = 255;
+  return (int16_t)x;
+}
+
+/* Decide el nombre del color a partir de R, G, B (0-255) usando el tono */
+static const char *Color_Nombre(int r, int g, int b)
+{
+  int mx = r, mn = r;
+  int d;
+  long h;
+
+  if (g > mx) mx = g;
+  if (b > mx) mx = b;
+  if (g < mn) mn = g;
+  if (b < mn) mn = b;
+
+  if (mx < UMBRAL_OSCURO) return "negro";
+
+  d = mx - mn;
+  if ((d * 100) / mx < UMBRAL_SATURACION)
+  {
+    return (mx > UMBRAL_CLARO) ? "blanco" : "gris";
+  }
+
+  /* Tono en grados (0 = rojo, 120 = verde, 240 = azul) */
+  if (mx == r)      h = (60L * (g - b)) / d;
+  else if (mx == g) h = 120L + (60L * (b - r)) / d;
+  else              h = 240L + (60L * (r - g)) / d;
+  if (h < 0) h += 360;
+
+  if ((h < 15) || (h >= 330)) return "rojo";
+  if (h < 40)                 return "naranja";
+  if (h < 70)                 return "amarillo";
+  if (h < 165)                return "verde";
+  if (h < 255)                return "azul";
+  return "morado";
+}
+
+/* Llamar seguido. Nunca se queda esperando. */
+static void Color_Tarea(void)
+{
+  uint32_t ahora;
+  uint32_t dt;
+  uint32_t pulsos;
+  const char *c;
+
+  if (!c_iniciado) return;
+
+  ahora = Micros();
+  dt    = ahora - c_t0;
+
+  if (!c_contando)
+  {
+    /* Esperar 2 ms a que el sensor se acomode al nuevo filtro */
+    if (dt >= 2000)
+    {
+      c_cnt0     = color_pulsos;
+      c_t0       = ahora;
+      c_contando = 1;
+    }
+    return;
+  }
+
+  if (dt < COLOR_VENTANA_US) return;
+
+  pulsos = color_pulsos - c_cnt0;
+
+  /* Si el programa estuvo ocupado mucho tiempo, la lectura no sirve:
+     se descarta y se vuelve a medir.                                    */
+  if (dt < 500000UL)
+  {
+    /* Normalizar a pulsos por ventana (por si se midió un poco más) */
+    color_crudo[c_filtro] = (uint16_t)((pulsos * COLOR_VENTANA_US) / dt);
+    c_filtro = (uint8_t)((c_filtro + 1) % 4);
+  }
+
+  Color_Filtro(c_filtro);
+  c_t0       = ahora;
+  c_contando = 0;
+
+  if ((c_filtro != 0) || (dt >= 500000UL)) return;
+
+  /* Ya se midieron los 4 filtros: calcular el color */
+  color_rgb[0] = Color_Escala(color_crudo[0], NEGRO_R, BLANCO_R);
+  color_rgb[1] = Color_Escala(color_crudo[1], NEGRO_G, BLANCO_G);
+  color_rgb[2] = Color_Escala(color_crudo[2], NEGRO_B, BLANCO_B);
+
+  c = Color_Nombre(color_rgb[0], color_rgb[1], color_rgb[2]);
+  color_instante = c;
+  color_ciclos++;
+
+  if (c == c_candidato)
+  {
+    if (c_repeticiones < 255) c_repeticiones++;
+  }
+  else
+  {
+    c_candidato    = c;
+    c_repeticiones = 1;
+  }
+
+  if ((c_repeticiones >= COLOR_ESTABLE) && (c != color_leido))
+  {
+    color_leido    = c;
+    t_color_cambio = HAL_GetTick();
+#if (MODO != 9)
+    color_pelota   = c;                 /* Se envía a la base de datos.
+                                           En el MODO 9 color_pelota es el
+                                           color que se está buscando.   */
+#endif
+  }
+}
+
+#else  /* COLOR_ACTIVO == 0 */
+
+static void Color_Iniciar(void) { }
+static void Color_Tarea(void)   { }
+
+#endif /* COLOR_ACTIVO */
+
+/* =====================================================================
+   BRAZOS (2 SERVOS)
+   El TIM2 genera una señal de 50 Hz en cada servo. El ancho del pulso
+   (0.5 a 2.5 ms) decide el ángulo. Brazos_Tarea() mueve los brazos poco
+   a poco hacia el ángulo pedido para no golpear la pelota.
+   ===================================================================== */
+
+static void Servo_Escribir(uint32_t canal, int16_t angulo)
+{
+  uint32_t pulso;
+
+  if (angulo < 0)   angulo = 0;
+  if (angulo > 180) angulo = 180;
+
+  pulso = SERVO_PULSO_MIN_US +
+          ((uint32_t)(SERVO_PULSO_MAX_US - SERVO_PULSO_MIN_US) * (uint32_t)angulo) / 180U;
+  __HAL_TIM_SET_COMPARE(&htim2, canal, pulso);
+}
+
+static void Brazos_Iniciar(void)
+{
+  Servo_Escribir(TIM_CHANNEL_1, brazo_izq);
+  Servo_Escribir(TIM_CHANNEL_2, brazo_der);
+  HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1);
+  HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_2);
+}
+
+static void Brazos_Abrir(void)
+{
+  brazo_izq_meta  = BRAZO_IZQ_ABIERTO;
+  brazo_der_meta  = BRAZO_DER_ABIERTO;
+  brazos_cerrados = 0;
+}
+
+static void Brazos_Cerrar(void)
+{
+  brazo_izq_meta  = BRAZO_IZQ_CERRADO;
+  brazo_der_meta  = BRAZO_DER_CERRADO;
+  brazos_cerrados = 1;
+}
+
+/* Acerca un ángulo a su meta sin pasarse */
+static int16_t Brazos_Acercar(int16_t actual, int16_t meta, int16_t paso)
+{
+  if (actual < meta) { actual += paso; if (actual > meta) actual = meta; }
+  else if (actual > meta) { actual -= paso; if (actual < meta) actual = meta; }
+  return actual;
+}
+
+/* Llamar seguido: mueve los brazos un poquito cada 20 ms */
+static void Brazos_Tarea(void)
+{
+  static uint32_t t_ultimo = 0;
+  uint32_t ahora = HAL_GetTick();
+  int16_t  paso;
+
+  if ((ahora - t_ultimo) < 20) return;
+  paso = (int16_t)((BRAZOS_VELOCIDAD * (ahora - t_ultimo)) / 1000U);
+  if (paso < 1)  paso = 1;
+  if (paso > 30) paso = 30;
+  t_ultimo = ahora;
+
+  brazo_izq = Brazos_Acercar(brazo_izq, brazo_izq_meta, paso);
+  brazo_der = Brazos_Acercar(brazo_der, brazo_der_meta, paso);
+
+  Servo_Escribir(TIM_CHANNEL_1, brazo_izq);
+  Servo_Escribir(TIM_CHANNEL_2, brazo_der);
+}
+
+/* =====================================================================
+   LED RGB (ÁNODO COMÚN)
+   La interrupción del TIM1 (cada 1 ms) hace un PWM por software de 10
+   pasos (100 Hz) en cada color, así se pueden mezclar: naranja, morado...
+   ===================================================================== */
+
+static void RGB_Iniciar(void)
+{
+  GPIO_InitTypeDef g = {0};
+
+  HAL_GPIO_WritePin(RGB_PORT, RGB_R_PIN | RGB_G_PIN | RGB_B_PIN, GPIO_PIN_SET);
+  g.Pin   = RGB_R_PIN | RGB_G_PIN | RGB_B_PIN;
+  g.Mode  = GPIO_MODE_OUTPUT_PP;
+  g.Pull  = GPIO_NOPULL;
+  g.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(RGB_PORT, &g);
+
+  /* TIM1: 72 MHz / 72 / 1000 = 1 kHz, con interrupción */
+  __HAL_RCC_TIM1_CLK_ENABLE();
+  TIM1->CR1  = 0;
+  TIM1->PSC  = 71;
+  TIM1->ARR  = 999;
+  TIM1->EGR  = TIM_EGR_UG;
+  TIM1->SR   = 0;
+  TIM1->DIER = TIM_DIER_UIE;
+  TIM1->CR1  = TIM_CR1_CEN;
+  HAL_NVIC_SetPriority(TIM1_UP_IRQn, 3, 0);
+  HAL_NVIC_EnableIRQ(TIM1_UP_IRQn);
+}
+
+/* Pone el LED del color indicado (con su nombre en español) */
+static void RGB_Color(const char *n)
+{
+  uint8_t r = 0, g = 0, b = 0;
+
+  if (n != NULL)
+  {
+    if      (strcmp(n, "rojo")     == 0) { r = 10; }
+    else if (strcmp(n, "naranja")  == 0) { r = 10; g = 2; }
+    else if (strcmp(n, "amarillo") == 0) { r = 10; g = 6; }
+    else if (strcmp(n, "verde")    == 0) { g = 10; }
+    else if (strcmp(n, "azul")     == 0) { b = 10; }
+    else if (strcmp(n, "morado")   == 0) { r = 6; b = 10; }
+    else if (strcmp(n, "blanco")   == 0) { r = 10; g = 10; b = 10; }
+    else if (strcmp(n, "negro")    == 0) { r = 1; g = 1; b = 1; }   /* tenue */
+  }
+
+  rgb_r = r;
+  rgb_g = g;
+  rgb_b = b;
+}
+
+/* Todo lo que corre "en segundo plano" mientras el carro hace lo suyo */
+static void Tareas_Fondo(void)
+{
+  WiFi_Tarea();
+  Color_Tarea();
+  Brazos_Tarea();
+  IMU_Tarea();
+}
+
+
+/* =====================================================================
    SEÑALES DE ERROR (LED + carita triste en la OLED)
    1 parpadeo  = rueda IZQUIERDA
    2 parpadeos = rueda DERECHA
@@ -1809,7 +2430,7 @@ static void Esperar_ms(uint32_t ms)
       t_pant = HAL_GetTick();
       Pantalla_Actualizar();           /* Carita triste animada */
     }
-    WiFi_Tarea();
+    Tareas_Fondo();
     HAL_Delay(5);
   }
 }
@@ -1818,6 +2439,8 @@ static void Senal_Error(uint8_t n)
 {
   codigo_error   = n;
   alerta_llantas = n;          /* Se envía la alerta a la base de datos */
+  RGB_Color("rojo");
+  rgb_parpadeo   = 1;
 
   movimiento     = 'S';
 
@@ -1928,22 +2551,40 @@ static void Prueba_Hardware(void)
     falla |= 2;
   }
 
-  if (falla)
+  /* Mostrar los pulsos de cada prueba (se quedan en la pantalla) */
   {
-    Senal_Error(falla);
+    char  linea[32];
+    char *p;
+
+    p = linea;
+    p = Agregar_Texto(p, "Izq ad:");
+    p = Agregar_Numero(p, prueba_izq_adelante);
+    p = Agregar_Texto(p, " at:");
+    p = Agregar_Numero(p, prueba_izq_atras);
+    *p = '\0';
+    Pantalla_Texto(0, linea);
+
+    p = linea;
+    p = Agregar_Texto(p, "Der ad:");
+    p = Agregar_Numero(p, prueba_der_adelante);
+    p = Agregar_Texto(p, " at:");
+    p = Agregar_Numero(p, prueba_der_atras);
+    *p = '\0';
+    Pantalla_Texto(1, linea);
+
+    if (falla == 1)      Pantalla_Texto(2, "FALLA: izquierda");
+    else if (falla == 2) Pantalla_Texto(2, "FALLA: derecha");
+    else if (falla == 3) Pantalla_Texto(2, "FALLA: ambas");
+    else                 Pantalla_Texto(2, "Todo OK!");
+    Pantalla_Texto(3, "RESET = repetir");
   }
 
-  mision_terminada = 1;
-  Pantalla_Actualizar();               /* Carita de fiesta */
+  if (falla) { RGB_Color("rojo");  rgb_parpadeo = 1; }
+  else       { RGB_Color("verde"); rgb_parpadeo = 0; }
 
   while (1)
   {
-    HAL_GPIO_TogglePin(LED_PORT, LED_PIN);
-    for (uint8_t i = 0; i < 10; i++)
-    {
-      Pantalla_Actualizar();
-      HAL_Delay(100);
-    }
+    HAL_Delay(100);
   }
 }
 
@@ -1956,11 +2597,7 @@ static void Prueba_Hardware(void)
    va leyendo con BT_Leer() y mueve los motores.
    ===================================================================== */
 
-#if (MODO == 6)
-
-static char    pedido     = 'S';    /* Último movimiento pedido por el celular */
-static char    mov_actual = 'S';    /* Movimiento aplicado a los motores       */
-static int32_t vel_bt     = VEL_BT_INICIAL;
+#if (MODO == 6) || (MODO == 9)
 
 static void BT_Iniciar(void)
 {
@@ -2013,6 +2650,14 @@ static void BT_Enviar_Texto(const char *s)
     USART1->DR = (uint8_t)*s++;
   }
 }
+
+#endif /* MODO == 6 || MODO == 9 */
+
+#if (MODO == 6)
+
+static char    pedido     = 'S';    /* Último movimiento pedido por el celular */
+static char    mov_actual = 'S';    /* Movimiento aplicado a los motores       */
+static int32_t vel_bt     = VEL_BT_INICIAL;
 
 static uint8_t Es_Adelante(char m)
 {
@@ -2138,7 +2783,19 @@ static uint8_t BT_Procesar(int c)
       if (vel_bt < VEL_MINIMA) vel_bt = VEL_MINIMA;
       return 1;
 
-    default:            /* Luces, servos (J/K con números), T, D: se ignoran */
+    case 'M':                                      /* Luz delantera ON: cerrar brazos */
+    case 'N':                                      /* Luz trasera ON: también cierra */
+      Brazos_Cerrar();
+      rgb_parpadeo = 1;                            /* "Tengo la pelota" */
+      break;
+
+    case 'm':                                      /* Luz delantera OFF: abrir brazos */
+    case 'n':
+      Brazos_Abrir();
+      rgb_parpadeo = 0;
+      break;
+
+    default:            /* Otra luz, servos (J/K con números), T, D: se ignoran */
       break;
   }
 
@@ -2257,14 +2914,1415 @@ static void Modo_Bluetooth(void)
       t_pantalla = ahora;
 
       Pantalla_Actualizar();           /* La carita reacciona sola */
+
+      /* LED RGB: el color de la pelota que ve el sensor (apagado si
+         no ve nada). Si los brazos están cerrados, además parpadea.   */
+      if ((strcmp(color_leido, "negro") == 0) || (strcmp(color_leido, "gris") == 0))
+        RGB_Color(NULL);
+      else
+        RGB_Color(color_leido);
     }
 
-    WiFi_Tarea();
+    Tareas_Fondo();
     HAL_Delay(5);
   }
 }
 
 #endif /* MODO == 6 */
+
+/* =====================================================================
+   MODO 9: BUSCAR UNA PELOTA DEL COLOR QUE LE DIGAS POR BLUETOOTH
+   Desde una app de terminal Bluetooth escribe el color y Enter:
+       rojo, naranja, amarillo, verde, azul, morado, blanco o negro
+       (también vale "roja", "amarilla", "morada"...)
+       parar  -> se detiene y espera otro color
+       abrir / cerrar -> mueve los brazos a mano
+   ===================================================================== */
+
+#if (MODO == 9)
+
+typedef enum
+{
+  B_ESPERAR = 0,      /* Quieto, esperando que le digan un color   */
+  B_EXPLORAR,         /* Avanza buscando objetos                   */
+  B_ACERCAR,          /* Vio algo: se acerca despacio              */
+  B_LEER,             /* Quieto frente al objeto, leyendo el color */
+  B_RETROCEDER,       /* No era: se echa para atrás                */
+  B_GIRAR,            /* Gira al azar para buscar en otro lado     */
+  B_ENCONTRADA        /* ¡La encontró!                             */
+} EstadoBusqueda;
+
+static EstadoBusqueda b_estado    = B_ESPERAR;
+static const char    *b_objetivo  = NULL;     /* Color que se busca        */
+static uint32_t       b_meta      = 0;        /* Pulsos del tramo actual   */
+static uint32_t       b_t_estado  = 0;
+static uint8_t        b_ciclos0   = 0;
+static uint8_t        b_aciertos  = 0;
+static uint8_t        b_lecturas  = 0;
+static uint32_t       b_azar      = 12345;
+static char           b_texto[24];            /* Mensaje para la carita    */
+
+/* Número al azar sencillo (para los giros) */
+static uint32_t Azar(void)
+{
+  b_azar = b_azar * 1103515245UL + 12345UL;
+  return (b_azar >> 16) & 0x7FFF;
+}
+
+static uint32_t Cm_A_Pulsos(float cm)
+{
+  return (uint32_t)((cm * FACTOR_DISTANCIA) / CM_POR_PULSO + 0.5f);
+}
+
+static uint32_t Grados_A_Pulsos(uint32_t grados)
+{
+  float arco = ((float)grados / 360.0f) * PI_F * ANCHO_EJE_CM * FACTOR_GIRO;
+  return (uint32_t)(arco / CM_POR_PULSO + 0.5f);
+}
+
+/* Suma a la distancia total lo recorrido y pone los contadores en 0 */
+static void Busq_Guardar_Distancia(void)
+{
+  uint32_t a;
+  uint32_t b;
+
+  __disable_irq();
+  a = cuenta_A;
+  b = cuenta_B;
+  cuenta_A = 0;
+  cuenta_B = 0;
+  __enable_irq();
+
+  if (en_recta)
+  {
+    acc_recta.real_A += a;
+    acc_recta.real_B += b;
+  }
+}
+
+/* Mueve los motores. tipo: 'F' adelante, 'B' atrás, 'L'/'R' girar, 'S' parar */
+static void Busq_Mover(char tipo, int32_t vel)
+{
+  Busq_Guardar_Distancia();
+  en_recta   = ((tipo == 'F') || (tipo == 'B')) ? 1 : 0;
+  movimiento = tipo;
+
+  MotorA_Velocidad(vel);
+  MotorB_Velocidad(vel);
+
+  switch (tipo)
+  {
+    case 'F': MotorA_Direccion(ADELANTE); MotorB_Direccion(ADELANTE); break;
+    case 'B': MotorA_Direccion(ATRAS);    MotorB_Direccion(ATRAS);    break;
+    case 'L': MotorA_Direccion(ATRAS);    MotorB_Direccion(ADELANTE); break;
+    case 'R': MotorA_Direccion(ADELANTE); MotorB_Direccion(ATRAS);    break;
+    default:
+      MotorA_Freno();
+      MotorB_Freno();
+      movimiento = 'S';
+      break;
+  }
+}
+
+static uint32_t Busq_Recorrido(void)
+{
+  return (cuenta_A + cuenta_B) / 2;
+}
+
+static void Busq_Pasar(EstadoBusqueda nuevo)
+{
+  b_estado   = nuevo;
+  b_t_estado = HAL_GetTick();
+}
+
+/* Convierte lo escrito en un color válido (o NULL si no lo es) */
+static const char *Busq_Color_Valido(const char *t)
+{
+  static const char *const nombres[][2] =
+  {
+    { "rojo",     "roja"     },
+    { "naranja",  "naranja"  },
+    { "amarillo", "amarilla" },
+    { "verde",    "verde"    },
+    { "azul",     "azul"     },
+    { "morado",   "morada"   },
+    { "blanco",   "blanca"   },
+    { "negro",    "negra"    }
+  };
+
+  for (uint8_t i = 0; i < 8; i++)
+  {
+    if ((strcmp(t, nombres[i][0]) == 0) || (strcmp(t, nombres[i][1]) == 0))
+    {
+      return nombres[i][0];
+    }
+  }
+  return NULL;
+}
+
+static void Busq_Empezar(const char *color)
+{
+  char *q;
+
+  b_objetivo       = color;
+  color_pelota     = color;               /* Se guarda en la base de datos */
+  RGB_Color(color);
+  rgb_parpadeo     = 0;
+  estado_carro     = "buscar_pelota";
+  mision_terminada = 0;
+  Brazos_Abrir();                         /* Brazos listos para agarrar */
+
+  q = b_texto;
+  q = Agregar_Texto(q, "Busco ");
+  q = Agregar_Texto(q, color);
+  q = Agregar_Texto(q, "...");
+  *q = '\0';
+  mensaje_fijo = b_texto;
+
+  BT_Enviar_Texto("Buscando pelota ");
+  BT_Enviar_Texto(color);
+  BT_Enviar_Texto("\r\n");
+
+  b_meta = Cm_A_Pulsos(TRAMO_BUSQUEDA_CM);
+  Busq_Mover('F', VEL_BUSQUEDA);
+  Busq_Pasar(B_EXPLORAR);
+}
+
+static void Busq_Parar(const char *texto)
+{
+  Busq_Mover('S', 0);
+  mensaje_fijo = texto;
+  Busq_Pasar(B_ESPERAR);
+}
+
+/* Procesa una línea escrita desde el celular */
+static void Busq_Comando(char *linea)
+{
+  const char *color;
+  char *r = linea;
+  char *w = linea;
+
+  /* Minúsculas, sin espacios ni caracteres invisibles */
+  while (*r)
+  {
+    char ch = *r++;
+    if ((ch >= 'A') && (ch <= 'Z')) ch = (char)(ch - 'A' + 'a');
+    if ((ch > ' ') && (ch <= '~')) *w++ = ch;     /* Sin espacios ni invisibles */
+  }
+  *w = '\0';
+
+  if (linea[0] == '\0') return;
+
+  if ((strcmp(linea, "parar") == 0) || (strcmp(linea, "stop") == 0) ||
+      (strcmp(linea, "s") == 0))
+  {
+    Busq_Parar("Que color busco?");
+    BT_Enviar_Texto("Parado. Escribe un color.\r\n");
+    return;
+  }
+
+  if (strcmp(linea, "abrir") == 0)
+  {
+    Brazos_Abrir();
+    BT_Enviar_Texto("Brazos abiertos\r\n");
+    return;
+  }
+  if (strcmp(linea, "cerrar") == 0)
+  {
+    Brazos_Cerrar();
+    BT_Enviar_Texto("Brazos cerrados\r\n");
+    return;
+  }
+
+  color = Busq_Color_Valido(linea);
+  if (color != NULL)
+  {
+    Busq_Empezar(color);
+  }
+  else
+  {
+    BT_Enviar_Texto("No conozco ese color. Usa: rojo, naranja, amarillo,"
+                    " verde, azul, morado, blanco o negro."
+                    " Tambien: abrir, cerrar, parar\r\n");
+  }
+}
+
+static void Modo_Buscar(void)
+{
+  char     linea[24];
+  uint8_t  largo     = 0;
+  uint32_t t_letra   = 0;
+  uint32_t t_medir   = 0;
+  uint32_t t_pant    = 0;
+  uint32_t t_mov_A;
+  uint32_t t_mov_B;
+  uint32_t prev_A    = 0;
+  uint32_t prev_B    = 0;
+  uint32_t d         = 999;
+  uint32_t ahora;
+  int      c;
+  char     *q;
+
+  BT_Iniciar();
+  HAL_GPIO_WritePin(STBY_PORT, STBY_PIN, GPIO_PIN_SET);
+  Busq_Mover('S', 0);
+
+  b_azar = HAL_GetTick() ^ (uint32_t)color_crudo[3];
+  Pantalla_Saludo("Que color busco?");
+  mensaje_fijo = "Que color busco?";
+  BT_Enviar_Texto("Carro listo. Escribe el color de la pelota (ej: rojo)\r\n");
+
+  t_mov_A = HAL_GetTick();
+  t_mov_B = t_mov_A;
+
+  while (1)
+  {
+    ahora = HAL_GetTick();
+
+    /* 1) Leer lo que se escribió por Bluetooth (lo guardó la interrupción) */
+    while ((c = BT_Leer()) >= 0)
+    {
+      t_letra = ahora;
+      if ((c == '\r') || (c == '\n'))
+      {
+        linea[largo] = '\0';
+        Busq_Comando(linea);
+        largo = 0;
+      }
+      else if (largo < sizeof(linea) - 1)
+      {
+        linea[largo++] = (char)c;
+      }
+    }
+    /* Si la app no manda Enter, se toma la palabra tras 0.5 s sin letras */
+    if ((largo > 0) && ((ahora - t_letra) > 500))
+    {
+      linea[largo] = '\0';
+      Busq_Comando(linea);
+      largo = 0;
+    }
+
+    /* 2) Medir distancia mientras se mueve hacia adelante */
+    if (((b_estado == B_EXPLORAR) || (b_estado == B_ACERCAR)) &&
+        ((ahora - t_medir) >= PERIODO_MEDICION_MS))
+    {
+      t_medir = ahora;
+      d = Medir_Distancia_cm();
+    }
+
+    /* 3) Rueda atascada: avisa y se echa para atrás */
+    if ((cuenta_A != prev_A) || (movimiento == 'S'))
+    {
+      if (cuenta_A != prev_A) alerta_llantas &= (uint8_t)~1U;
+      prev_A  = cuenta_A;
+      t_mov_A = ahora;
+    }
+    if ((cuenta_B != prev_B) || (movimiento == 'S'))
+    {
+      if (cuenta_B != prev_B) alerta_llantas &= (uint8_t)~2U;
+      prev_B  = cuenta_B;
+      t_mov_B = ahora;
+    }
+    if ((ahora - t_mov_A) > TIMEOUT_ATASCO_MS) alerta_llantas |= 1;
+    if ((ahora - t_mov_B) > TIMEOUT_ATASCO_MS) alerta_llantas |= 2;
+
+    if (alerta_llantas && (b_estado != B_RETROCEDER) &&
+        ((b_estado == B_EXPLORAR) || (b_estado == B_ACERCAR) || (b_estado == B_GIRAR)))
+    {
+      b_meta = Cm_A_Pulsos(RETROCESO_CM);
+      Busq_Mover('B', VEL_BUSQUEDA);
+      Busq_Pasar(B_RETROCEDER);
+      t_mov_A = ahora;
+      t_mov_B = ahora;
+    }
+
+    /* 4) Máquina de estados de la búsqueda */
+    switch (b_estado)
+    {
+      case B_ESPERAR:
+      case B_ENCONTRADA:
+        break;
+
+      case B_EXPLORAR:
+        Ajustar_Velocidades(VEL_BUSQUEDA, 60000, 60000);   /* Ir recto */
+        if (d <= DIST_DETECTAR_CM)
+        {
+          b_meta = Cm_A_Pulsos((float)d + 3.0f);           /* Tope de seguridad */
+          Busq_Mover('F', VEL_ACERCAR);
+          Busq_Pasar(B_ACERCAR);
+        }
+        else if (Busq_Recorrido() >= b_meta)
+        {
+          uint32_t g = GIRO_MIN_GRADOS + Azar() % (GIRO_MAX_GRADOS - GIRO_MIN_GRADOS + 1);
+          b_meta = Grados_A_Pulsos(g);
+          Busq_Mover((Azar() & 1) ? 'L' : 'R', VEL_GIRO);
+          Busq_Pasar(B_GIRAR);
+        }
+        break;
+
+      case B_ACERCAR:
+        Ajustar_Velocidades(VEL_ACERCAR, 60000, 60000);
+        if ((d <= DIST_LEER_CM) || (Busq_Recorrido() >= b_meta) ||
+            ((ahora - b_t_estado) > 4000))
+        {
+          Busq_Mover('S', 0);
+          mensaje_fijo = "Revisando...";
+          b_ciclos0  = color_ciclos;
+          b_aciertos = 0;
+          b_lecturas = 0;
+          Busq_Pasar(B_LEER);
+        }
+        break;
+
+      case B_LEER:
+        /* Esperar 300 ms quieto y luego tomar LECTURAS_COLOR lecturas */
+        if (((ahora - b_t_estado) > 300) && (color_ciclos != b_ciclos0))
+        {
+          b_ciclos0 = color_ciclos;
+          b_lecturas++;
+          if (strcmp(color_instante, b_objetivo) == 0) b_aciertos++;
+        }
+
+        if (b_lecturas >= LECTURAS_COLOR)
+        {
+          if (b_aciertos * 2 > b_lecturas)               /* La mayoría coincide */
+          {
+            q = b_texto;
+            q = Agregar_Texto(q, "Encontre ");
+            q = Agregar_Texto(q, b_objetivo);
+            q = Agregar_Texto(q, "!");
+            *q = '\0';
+            mensaje_fijo     = b_texto;
+            mision_terminada = 1;                        /* Carita de fiesta */
+            estado_carro     = "buscar_canasta";         /* Siguiente fase   */
+            Brazos_Cerrar();                             /* ¡Agarrarla!      */
+            rgb_parpadeo = 1;
+            BT_Enviar_Texto("Pelota encontrada! La tengo.\r\n");
+            Busq_Pasar(B_ENCONTRADA);
+          }
+          else
+          {
+            q = b_texto;
+            q = Agregar_Texto(q, "No es ");
+            q = Agregar_Texto(q, b_objetivo);
+            *q = '\0';
+            mensaje_fijo = b_texto;
+            b_meta = Cm_A_Pulsos(RETROCESO_CM);
+            Busq_Mover('B', VEL_BUSQUEDA);
+            Busq_Pasar(B_RETROCEDER);
+          }
+        }
+        break;
+
+      case B_RETROCEDER:
+        Ajustar_Velocidades(VEL_BUSQUEDA, 60000, 60000);
+        if ((Busq_Recorrido() >= b_meta) || ((ahora - b_t_estado) > 3000))
+        {
+          uint32_t g = GIRO_MIN_GRADOS + Azar() % (GIRO_MAX_GRADOS - GIRO_MIN_GRADOS + 1);
+          b_meta = Grados_A_Pulsos(g);
+          Busq_Mover((Azar() & 1) ? 'L' : 'R', VEL_GIRO);
+          Busq_Pasar(B_GIRAR);
+        }
+        break;
+
+      case B_GIRAR:
+        Ajustar_Velocidades(VEL_GIRO, 60000, 60000);
+        if ((Busq_Recorrido() >= b_meta) || ((ahora - b_t_estado) > 4000))
+        {
+          q = b_texto;
+          q = Agregar_Texto(q, "Busco ");
+          q = Agregar_Texto(q, b_objetivo);
+          q = Agregar_Texto(q, "...");
+          *q = '\0';
+          mensaje_fijo = b_texto;
+          d = 999;
+          b_meta = Cm_A_Pulsos(TRAMO_BUSQUEDA_CM);
+          Busq_Mover('F', VEL_BUSQUEDA);
+          Busq_Pasar(B_EXPLORAR);
+        }
+        break;
+
+      default:
+        Busq_Parar("Que color busco?");
+        break;
+    }
+
+    if (movimiento == 'S') LED_OFF(); else LED_ON();
+
+    /* 5) Pantalla */
+    if ((ahora - t_pant) >= PERIODO_PANTALLA_MS)
+    {
+      t_pant = ahora;
+      Pantalla_Actualizar();
+    }
+
+    Tareas_Fondo();                       /* WiFi y sensor de color */
+    HAL_Delay(5);
+  }
+}
+
+#endif /* MODO == 9 */
+
+/* =====================================================================
+   IMU MPU-6050 POR I2C (por software, en PB4 = SCL y PA12 = SDA)
+   Solo se usa el giroscopio Z: al integrar la velocidad de giro se sabe
+   hacia dónde mira el carro (imu_angulo, en grados).
+   ===================================================================== */
+
+#if USA_IMU
+
+#define SCL_ALTO()  (IMU_SCL_PORT->BSRR = IMU_SCL_PIN)
+#define SCL_BAJO()  (IMU_SCL_PORT->BRR  = IMU_SCL_PIN)
+#define SDA_ALTO()  (IMU_SDA_PORT->BSRR = IMU_SDA_PIN)
+#define SDA_BAJO()  (IMU_SDA_PORT->BRR  = IMU_SDA_PIN)
+#define SDA_LEER()  ((IMU_SDA_PORT->IDR & IMU_SDA_PIN) != 0U)
+
+static float    imu_offset  = 0.0f;     /* Error del giroscopio en reposo */
+static uint32_t imu_t_us    = 0;
+static uint8_t  imu_activo  = 0;
+#if IMU_INVERTIR
+static float    imu_signo   = -1.0f;    /* Se corrige solo en la misión */
+#else
+static float    imu_signo   = 1.0f;
+#endif
+
+static void I2C_Pausa(void)
+{
+  uint32_t t = Micros();
+  while ((Micros() - t) < 5U) { }          /* ~100 kHz */
+}
+
+static void I2C_Inicio(void)
+{
+  SDA_ALTO(); SCL_ALTO(); I2C_Pausa();
+  SDA_BAJO(); I2C_Pausa();
+  SCL_BAJO(); I2C_Pausa();
+}
+
+static void I2C_Fin(void)
+{
+  SDA_BAJO(); I2C_Pausa();
+  SCL_ALTO(); I2C_Pausa();
+  SDA_ALTO(); I2C_Pausa();
+}
+
+/* Devuelve 1 si el MPU respondió (ACK) */
+static uint8_t I2C_Escribir_Byte(uint8_t b)
+{
+  uint8_t ack;
+
+  for (uint8_t i = 0; i < 8; i++)
+  {
+    if (b & 0x80) SDA_ALTO(); else SDA_BAJO();
+    I2C_Pausa();
+    SCL_ALTO(); I2C_Pausa();
+    SCL_BAJO();
+    b <<= 1;
+  }
+  SDA_ALTO(); I2C_Pausa();                 /* Soltar SDA para el ACK */
+  SCL_ALTO(); I2C_Pausa();
+  ack = SDA_LEER() ? 0 : 1;
+  SCL_BAJO(); I2C_Pausa();
+  return ack;
+}
+
+static uint8_t I2C_Leer_Byte(uint8_t enviar_ack)
+{
+  uint8_t b = 0;
+
+  SDA_ALTO();
+  for (uint8_t i = 0; i < 8; i++)
+  {
+    I2C_Pausa();
+    SCL_ALTO(); I2C_Pausa();
+    b = (uint8_t)((b << 1) | (SDA_LEER() ? 1 : 0));
+    SCL_BAJO();
+  }
+  if (enviar_ack) SDA_BAJO(); else SDA_ALTO();
+  I2C_Pausa();
+  SCL_ALTO(); I2C_Pausa();
+  SCL_BAJO();
+  SDA_ALTO();
+  return b;
+}
+
+static uint8_t IMU_Escribir(uint8_t reg, uint8_t valor)
+{
+  uint8_t ok;
+  I2C_Inicio();
+  ok  = I2C_Escribir_Byte((uint8_t)(IMU_DIRECCION << 1));
+  ok &= I2C_Escribir_Byte(reg);
+  ok &= I2C_Escribir_Byte(valor);
+  I2C_Fin();
+  return ok;
+}
+
+static uint8_t IMU_Leer(uint8_t reg, uint8_t *buf, uint8_t n)
+{
+  uint8_t ok;
+  I2C_Inicio();
+  ok  = I2C_Escribir_Byte((uint8_t)(IMU_DIRECCION << 1));
+  ok &= I2C_Escribir_Byte(reg);
+  I2C_Inicio();                            /* Inicio repetido */
+  ok &= I2C_Escribir_Byte((uint8_t)((IMU_DIRECCION << 1) | 1U));
+  for (uint8_t i = 0; i < n; i++)
+  {
+    buf[i] = I2C_Leer_Byte((uint8_t)(i < (n - 1)));
+  }
+  I2C_Fin();
+  return ok;
+}
+
+/* Velocidad de giro en Z, en grados por segundo (sin corregir) */
+static float IMU_Giro_Z(void)
+{
+  uint8_t b[2];
+  int16_t crudo;
+
+  if (!IMU_Leer(0x47, b, 2)) { imu_fallos++; return 0.0f; }
+  crudo = (int16_t)((b[0] << 8) | b[1]);
+  return (float)crudo / 65.5f;             /* Escala ±500 °/s */
+}
+
+static void IMU_Iniciar(void)
+{
+  GPIO_InitTypeDef g = {0};
+  uint8_t id = 0;
+
+  /* SCL y SDA en drenador abierto (el módulo trae resistencias pull-up) */
+  SCL_ALTO();
+  SDA_ALTO();
+  g.Mode  = GPIO_MODE_OUTPUT_OD;
+  g.Pull  = GPIO_NOPULL;
+  g.Speed = GPIO_SPEED_FREQ_LOW;
+  g.Pin   = IMU_SCL_PIN;
+  HAL_GPIO_Init(IMU_SCL_PORT, &g);
+  g.Pin   = IMU_SDA_PIN;
+  HAL_GPIO_Init(IMU_SDA_PORT, &g);
+  I2C_Fin();
+  HAL_Delay(50);
+
+  imu_ok = IMU_Escribir(0x6B, 0x01);       /* Despertar, reloj del giroscopio */
+  HAL_Delay(50);
+  imu_ok &= IMU_Escribir(0x1A, 0x03);      /* Filtro pasa bajas ~44 Hz        */
+  imu_ok &= IMU_Escribir(0x1B, 0x08);      /* Giroscopio ±500 °/s             */
+  if (IMU_Leer(0x75, &id, 1)) imu_id = id; /* WHO_AM_I                        */
+
+  imu_angulo = 0.0f;
+  imu_t_us   = Micros();
+  imu_activo = 1;
+}
+
+/* Promedia el giroscopio quieto para quitarle el error. ¡No mover! */
+static void IMU_Calibrar(void)
+{
+  float suma = 0.0f;
+
+  for (uint16_t i = 0; i < 400; i++)
+  {
+    suma += IMU_Giro_Z();
+    HAL_Delay(3);
+  }
+  imu_offset = suma / 400.0f;
+  imu_angulo = 0.0f;
+  imu_t_us   = Micros();
+}
+
+/* Integra el giro (se llama desde Tareas_Fondo) */
+static void IMU_Tarea(void)
+{
+  uint32_t ahora;
+  float    dt;
+  float    gz;
+
+  if (!imu_activo || !imu_ok) return;
+
+  ahora = Micros();
+  dt = (float)(ahora - imu_t_us) * 1e-6f;
+  if (dt < 0.004f) return;                 /* Cada ~4 ms */
+  imu_t_us = ahora;
+  if (dt > 0.2f) dt = 0.2f;                /* Por si el programa se demoró */
+
+  gz = IMU_Giro_Z() - imu_offset;
+  gz *= imu_signo;
+  if ((gz > -0.3f) && (gz < 0.3f)) gz = 0.0f;   /* Ignorar ruido en reposo */
+
+  imu_angulo += gz * dt;
+}
+
+#else  /* !USA_IMU */
+
+static void IMU_Tarea(void) { }
+
+#endif /* USA_IMU */
+
+/* =====================================================================
+   MODO 11: MISIÓN COMPLETA AUTÓNOMA
+   Funciones "de un paso": cada una hace algo completo (girar a un
+   ángulo, avanzar X cm, barrer midiendo...) y mientras tanto sigue
+   atendiendo la pantalla, el WiFi, el sensor de color, los brazos y el
+   IMU (Tareas_Fondo).
+   ===================================================================== */
+
+#if (MODO == 11)
+
+#define MAX_MUESTRAS   80
+
+static int16_t  m_rumbo[MAX_MUESTRAS];     /* Ángulo de cada medición      */
+static uint16_t m_dist[MAX_MUESTRAS];      /* Distancia medida             */
+static uint8_t  m_n = 0;
+static char     m_texto[24];
+
+static uint32_t Mis_Pulsos(float cm)
+{
+  if (cm < 0.0f) cm = -cm;
+  return (uint32_t)((cm * FACTOR_DISTANCIA) / CM_POR_PULSO + 0.5f);
+}
+
+static float Mis_Cm(uint32_t pulsos)
+{
+  return ((float)pulsos * CM_POR_PULSO) / FACTOR_DISTANCIA;
+}
+
+static uint32_t Mis_Recorrido(void)
+{
+  return (cuenta_A + cuenta_B) / 2U;
+}
+
+/* Guarda la distancia recorrida (para la base de datos) y reinicia */
+static void Mis_Guardar_Distancia(void)
+{
+  uint32_t a;
+  uint32_t b;
+
+  __disable_irq();
+  a = cuenta_A;
+  b = cuenta_B;
+  cuenta_A = 0;
+  cuenta_B = 0;
+  __enable_irq();
+
+  if (en_recta)
+  {
+    acc_recta.real_A += a;
+    acc_recta.real_B += b;
+  }
+}
+
+/* tipo: 'F' adelante, 'B' atrás, 'L' gira izq., 'R' gira der., 'S' parar */
+static uint8_t m_luz_lecturas;          /* (se define más abajo) */
+
+static void Mis_Mover(char tipo, int32_t vel)
+{
+  if ((tipo == 'F') && (movimiento != 'F')) m_luz_lecturas = 0;
+  Mis_Guardar_Distancia();
+  en_recta   = ((tipo == 'F') || (tipo == 'B')) ? 1 : 0;
+  movimiento = tipo;
+
+  MotorA_Velocidad(vel);
+  MotorB_Velocidad(vel);
+
+  switch (tipo)
+  {
+    case 'F': MotorA_Direccion(ADELANTE); MotorB_Direccion(ADELANTE); break;
+    case 'B': MotorA_Direccion(ATRAS);    MotorB_Direccion(ATRAS);    break;
+    case 'L': MotorA_Direccion(ATRAS);    MotorB_Direccion(ADELANTE); break;
+    case 'R': MotorA_Direccion(ADELANTE); MotorB_Direccion(ATRAS);    break;
+    default:
+      MotorA_Freno();
+      MotorB_Freno();
+      movimiento = 'S';
+      break;
+  }
+}
+
+static void Mis_Mensaje(const char *t)
+{
+  mensaje_fijo = t;
+}
+
+/* Un ciclo de fondo: tareas, pantalla cada 100 ms y una pausa corta */
+/* Mientras busca la pelota, si el sensor de color ve el color objetivo
+   en cualquier momento (girando, avanzando...), se levanta m_vio para
+   que el carro se detenga y la revise.                                */
+static uint8_t  m_buscando     = 0;
+static uint8_t  m_vio          = 0;     /* 1 = vio el color, 2 = vio "algo" */
+static uint32_t m_ignorar_hasta = 0;
+static float    m_luz_base     = 0.0f;  /* Luz normal mientras avanza     */
+static uint8_t  m_acercando    = 0;     /* 1 = acercándose a leer: solo color */
+static uint8_t  m_luz_lecturas = 0;
+
+/* 1 si la luz que ve el sensor es muy distinta de la normal */
+static uint8_t Hay_Algo(void)
+{
+  float luz = (float)color_crudo[3];
+  float dif = luz - m_luz_base;
+  if (dif < 0.0f) dif = -dif;
+  return (uint8_t)((m_luz_base > 5.0f) &&
+                   (dif * 100.0f >= (float)UMBRAL_PRESENCIA_PCT * m_luz_base));
+}
+
+static void Mis_Fondo(void)
+{
+  static uint32_t t_pant = 0;
+  static uint8_t  ciclos_vistos = 0;
+
+  Tareas_Fondo();
+
+  if (m_buscando && (color_ciclos != ciclos_vistos))
+  {
+    ciclos_vistos = color_ciclos;
+    uint8_t libre = (uint8_t)((int32_t)(HAL_GetTick() - m_ignorar_hasta) >= 0);
+
+    if (!m_vio && libre && (strcmp(color_instante, COLOR_OBJETIVO) == 0))
+    {
+      m_vio = 1;
+      MotorA_Freno();                     /* Frenar ya, sin esperar */
+      MotorB_Freno();
+    }
+#if (UMBRAL_PRESENCIA_PCT > 0)
+    else if ((movimiento == 'F') && !m_acercando)
+    {
+      /* Las 2 primeras lecturas de cada avance solo aprenden la luz
+         normal; después, un cambio brusco = hay algo adelante.        */
+      if (m_luz_lecturas < 2)
+      {
+        m_luz_base = (m_luz_lecturas == 0) ? (float)color_crudo[3]
+                   : 0.5f * (m_luz_base + (float)color_crudo[3]);
+        m_luz_lecturas++;
+      }
+      else if (!m_vio && libre && Hay_Algo())
+      {
+        m_vio = 2;
+        MotorA_Freno();
+        MotorB_Freno();
+      }
+      else
+      {
+        m_luz_base += 0.15f * ((float)color_crudo[3] - m_luz_base);
+      }
+    }
+#endif
+  }
+  if ((HAL_GetTick() - t_pant) >= PERIODO_PANTALLA_MS)
+  {
+    t_pant = HAL_GetTick();
+    Pantalla_Actualizar();
+  }
+  HAL_Delay(2);
+}
+
+/* Espera sin moverse, sin dejar de atender todo */
+static void Mis_Esperar(uint32_t ms)
+{
+  uint32_t t0 = HAL_GetTick();
+  while ((HAL_GetTick() - t0) < ms) Mis_Fondo();
+}
+
+/* Gira en su sitio hasta mirar hacia "meta" grados (con el IMU) */
+static void Girar_A(float meta)
+{
+  for (uint8_t intento = 0; intento < 3; intento++)
+  {
+    uint32_t t0 = HAL_GetTick();
+
+    while ((HAL_GetTick() - t0) < 4000)
+    {
+      float err = meta - imu_angulo;
+
+      if (m_vio) { Mis_Mover('S', 0); return; }
+      float abs_err = (err < 0.0f) ? -err : err;
+
+      if (abs_err <= TOLERANCIA_GIRO) break;
+
+      Mis_Mover((err > 0.0f) ? 'L' : 'R',
+                (abs_err > 25.0f) ? VEL_GIRO : VEL_GIRO_LENTO);
+      Mis_Fondo();
+    }
+
+    Mis_Mover('S', 0);
+    Mis_Esperar(200);                       /* Que se quede quieto */
+
+    {
+      float err = meta - imu_angulo;
+      if ((err <= TOLERANCIA_GIRO) && (err >= -TOLERANCIA_GIRO)) return;
+    }
+  }
+}
+
+/* Avanza (cm > 0) o retrocede (cm < 0) manteniendo el rumbo con el IMU.
+   Si parar_cm > 0 y va hacia adelante, se detiene al ver algo a esa
+   distancia o menos. Devuelve los cm que recorrió de verdad.          */
+static float Avanzar(float cm, int32_t vel, float rumbo, uint32_t parar_cm)
+{
+  uint32_t meta   = Mis_Pulsos(cm);
+  char     tipo   = (cm >= 0.0f) ? 'F' : 'B';
+  uint32_t t0     = HAL_GetTick();
+  uint32_t t_med  = 0;
+  uint32_t prev   = 0;
+  uint32_t t_mov  = t0;
+  uint32_t hecho;
+
+  Mis_Mover(tipo, vel);
+
+  while ((Mis_Recorrido() < meta) && !m_vio)
+  {
+    uint32_t ahora = HAL_GetTick();
+    float    err   = rumbo - imu_angulo;
+    int32_t  corr  = (int32_t)(KP_RUMBO * err);
+    int32_t  vA, vB;
+
+    /* Obstáculo al frente */
+    if ((tipo == 'F') && (parar_cm > 0) && ((ahora - t_med) >= PERIODO_MEDICION_MS))
+    {
+      t_med = ahora;
+      if (Medir_Distancia_cm() <= parar_cm) break;
+    }
+
+    /* Mantener el rumbo: si se desvía, una rueda va más rápido */
+    if (corr >  CORRECCION_MAX) corr =  CORRECCION_MAX;
+    if (corr < -CORRECCION_MAX) corr = -CORRECCION_MAX;
+    if (tipo == 'B') corr = -corr;
+    vA = vel - corr;
+    vB = vel + corr;
+    if (vA < VEL_MINIMA) vA = VEL_MINIMA;
+    if (vB < VEL_MINIMA) vB = VEL_MINIMA;
+    MotorA_Velocidad(vA);
+    MotorB_Velocidad(vB);
+
+    /* Ruedas atascadas: avisar y no seguir empujando */
+    if (Mis_Recorrido() != prev) { prev = Mis_Recorrido(); t_mov = ahora; }
+    if ((ahora - t_mov) > TIMEOUT_ATASCO_MS)
+    {
+      alerta_llantas = 3;
+      break;
+    }
+    if ((ahora - t0) > 20000) break;        /* Seguridad */
+
+    Mis_Fondo();
+  }
+
+  hecho = Mis_Recorrido();
+  Mis_Mover('S', 0);
+  Mis_Esperar(150);
+  alerta_llantas = 0;
+  return (tipo == 'F') ? Mis_Cm(hecho) : -Mis_Cm(hecho);
+}
+
+/* Gira despacio de "desde" a "hasta" midiendo la distancia. Guarda las
+   mediciones en m_rumbo[] y m_dist[].                                 */
+static void Barrido(float desde, float hasta)
+{
+  char     dir = (hasta > desde) ? 'L' : 'R';
+  uint32_t t0;
+
+  Girar_A(desde);
+  m_n = 0;
+  Mis_Mover(dir, VEL_BARRIDO);
+  t0 = HAL_GetTick();
+
+  while (((HAL_GetTick() - t0) < 8000) && !m_vio)
+  {
+    float a = imu_angulo;
+
+    if (((dir == 'L') && (a >= hasta)) || ((dir == 'R') && (a <= hasta))) break;
+
+    if (m_n < MAX_MUESTRAS)
+    {
+      uint32_t d = Medir_Distancia_cm();
+      m_rumbo[m_n] = (int16_t)imu_angulo;
+      m_dist[m_n]  = (uint16_t)((d > 999U) ? 999U : d);
+      m_n++;
+    }
+
+    /* Esperar a que se apague el eco anterior */
+    {
+      uint32_t t1 = HAL_GetTick();
+      while ((HAL_GetTick() - t1) < PERIODO_MEDICION_MS) Mis_Fondo();
+    }
+  }
+
+  Mis_Mover('S', 0);
+  Mis_Esperar(150);
+}
+
+/* Lee el color varias veces quieto. Devuelve 1 si la mayoría coincide */
+static uint8_t Es_Color_Objetivo(void)
+{
+  uint8_t  ciclos0 = color_ciclos;
+  uint8_t  lecturas = 0;
+  uint8_t  aciertos = 0;
+  uint32_t t0 = HAL_GetTick();
+
+  Mis_Esperar(120);
+  ciclos0 = color_ciclos;
+
+  while ((lecturas < LECTURAS_MISION) && ((HAL_GetTick() - t0) < 4000))
+  {
+    if (color_ciclos != ciclos0)
+    {
+      ciclos0 = color_ciclos;
+      lecturas++;
+      if (strcmp(color_instante, COLOR_OBJETIVO) == 0) aciertos++;
+    }
+    Mis_Fondo();
+  }
+
+  /* Ya la vio una vez en movimiento: basta con la mitad de las lecturas */
+  return (uint8_t)((lecturas > 0U) && ((aciertos * 2U) >= lecturas));
+}
+
+#define RAD_POR_GRADO  0.0174533f
+
+/* Seno y coseno livianos (polinomios), válidos para |x| < 1.6 rad.
+   Se usan en vez de math.h para que el programa quepa en el chip.     */
+static float Seno(float x)
+{
+  float x2 = x * x;
+  return x * (1.0f - x2 / 6.0f * (1.0f - x2 / 20.0f * (1.0f - x2 / 42.0f)));
+}
+
+static float Coseno(float x)
+{
+  float x2 = x * x;
+  return 1.0f - x2 / 2.0f * (1.0f - x2 / 12.0f * (1.0f - x2 / 30.0f * (1.0f - x2 / 56.0f)));
+}
+
+static float Tangente(float x)
+{
+  float c = Coseno(x);
+  if ((c < 0.05f) && (c > -0.05f)) c = (c < 0.0f) ? -0.05f : 0.05f;
+  return Seno(x) / c;
+}
+
+/* Distancia al frente: promedio de varias mediciones */
+static float Distancia_Frente(void)
+{
+  uint32_t suma = 0, n = 0;
+
+  for (uint8_t i = 0; i < 5; i++)
+  {
+    uint32_t d = Medir_Distancia_cm();
+    if (d < 999U) { suma += d; n++; }
+    Mis_Esperar(PERIODO_MEDICION_MS);
+  }
+  return (n > 0U) ? ((float)suma / (float)n) : 999.0f;
+}
+
+/* Con el muro al frente (a d0 cm, mirando hacia "base"), barre y busca
+   el hueco: donde el ultrasónico ve bastante más lejos que el muro.
+   Devuelve 1 y cuánto hay que moverse de lado para quedar frente al
+   centro del hueco (lateral > 0 = hacia la izquierda del carro).       */
+static uint8_t Buscar_Hueco(float base, float d0, float *lateral)
+{
+  uint8_t ini = 0, largo = 0, mejor_ini = 0, mejor_largo = 0;
+  float   a1, a2;
+
+  Barrido(base + (float)TUNEL_BARRIDO, base - (float)TUNEL_BARRIDO);
+
+  for (uint8_t i = 0; i < m_n; i++)
+  {
+    float a = ((float)m_rumbo[i] - base) * RAD_POR_GRADO;
+    float c = Coseno(a);
+    if (c < 0.3f) c = 0.3f;
+
+    if ((float)m_dist[i] > (d0 / c + (float)TUNEL_MARGEN_CM))
+    {
+      if (largo == 0) ini = i;
+      largo++;
+      if (largo > mejor_largo) { mejor_largo = largo; mejor_ini = ini; }
+    }
+    else
+    {
+      largo = 0;
+    }
+  }
+
+  if (mejor_largo < 2) return 0;
+
+  a1 = ((float)m_rumbo[mejor_ini] - base) * RAD_POR_GRADO;
+  a2 = ((float)m_rumbo[mejor_ini + mejor_largo - 1] - base) * RAD_POR_GRADO;
+  *lateral = d0 * (Tangente(a1) + Tangente(a2)) * 0.5f;
+  return 1;
+}
+
+#if (CANASTA == 0)
+/* Del último barrido, hacia dónde está el objeto más cercano (la
+   canasta). Usa dos mediciones seguidas para ignorar lecturas sueltas. */
+static uint8_t Objeto_Cercano(float *rumbo)
+{
+  uint16_t mejor = CANASTA_MAX_CM;
+  uint8_t  hay   = 0;
+
+  for (uint8_t i = 1; i < m_n; i++)
+  {
+    uint16_t d = (m_dist[i] > m_dist[i - 1]) ? m_dist[i] : m_dist[i - 1];
+    if (d < mejor)
+    {
+      mejor  = d;
+      *rumbo = 0.5f * ((float)m_rumbo[i] + (float)m_rumbo[i - 1]);
+      hay    = 1;
+    }
+  }
+  return hay;
+}
+#endif
+
+static void Mis_Agarrar(void)
+{
+  Mis_Mover('S', 0);
+  Mis_Mensaje("Te tengo!");
+  Brazos_Cerrar();
+  Mis_Esperar(1200);                       /* Que cierren los brazos */
+  estado_carro = "buscar_canasta";
+}
+
+/* ---------------- Posición del carro (para el zig-zag) ----------------
+   x = hacia la izquierda (+) o derecha (-) del inicio, en cm
+   y = hacia el frente desde el inicio, en cm
+   Solo se mueve en 4 direcciones (0, +90, 180, -90), así que basta con
+   sumar o restar lo que avanzó en cada una.                            */
+static float pos_x = 0.0f;
+static float pos_y = 0.0f;
+
+/* El ángulo equivalente a "base" más cercano a donde mira ahora
+   (por ejemplo 180 o -180, el que implique girar menos)               */
+static float Rumbo_Cercano(float base)
+{
+  while ((base - imu_angulo) > 180.0f)  base -= 360.0f;
+  while ((base - imu_angulo) < -180.0f) base += 360.0f;
+  return base;
+}
+
+/* Gira a una de las 4 direcciones y avanza (o retrocede) "cm",
+   actualizando la posición. dir: 0 frente, 1 izquierda, 2 atrás,
+   3 derecha. Devuelve lo que avanzó de verdad.                        */
+static float Mover_Eje(uint8_t dir, float cm, int32_t vel, uint32_t parar_cm)
+{
+  static const int16_t grados[4] = { 0, 90, 180, -90 };
+  float rumbo = Rumbo_Cercano((float)grados[dir & 3]);
+  float hecho;
+
+  Girar_A(rumbo);
+  if (m_vio) return 0.0f;
+  hecho = Avanzar(cm, vel, rumbo, parar_cm);
+
+  switch (dir & 3)
+  {
+    case 0: pos_y += hecho; break;
+    case 1: pos_x += hecho; break;
+    case 2: pos_y -= hecho; break;
+    default: pos_x -= hecho; break;
+  }
+  return hecho;
+}
+
+/* El sensor vio el color (m_vio = 1) o "algo" (m_vio = 2): frenó.
+   Se acerca despacio para leer bien el color y decide.
+   Devuelve: 0 no vio nada, 1 la agarró, 2 era otra (se echó atrás),
+             3 falsa alarma (no había nada: sigue igual).                */
+static uint8_t m_esquivo = 0;            /* 1 = acaba de esquivar otra pelota */
+
+static uint8_t Mis_Atender_Pelota(uint8_t dir)
+{
+  uint8_t ok;
+
+  if (!m_vio) return 0;
+
+  Mis_Mover('S', 0);
+  Mis_Mensaje("Veo algo...");
+  ok = (m_vio == 1) && Es_Color_Objetivo();
+
+  if (!ok)
+  {
+    /* Acercarse despacio: si en el camino ve el color, frena solo */
+    m_vio = 0;
+    m_ignorar_hasta = 0;
+    m_acercando     = 1;
+    Mover_Eje(dir, (float)ACERCAR_CM, VEL_ACERCAR_MIS, 0);
+    m_acercando     = 0;
+    ok = (m_vio == 1) || Es_Color_Objetivo();
+  }
+  m_vio = 0;
+
+  if (ok)
+  {
+    Mis_Agarrar();
+    return 1;
+  }
+
+  /* ¿Hay una pelota de otro color o no había nada? */
+  if ((strcmp(color_instante, "negro") == 0) || (strcmp(color_instante, "gris") == 0) ||
+      (strcmp(color_instante, "ninguno") == 0))
+  {
+    m_ignorar_hasta = HAL_GetTick() + 1500;      /* Falsa alarma */
+    Mis_Mensaje(m_texto);
+    return 3;
+  }
+
+  /* Era otra pelota: retroceder para sacarla del embudo */
+  m_esquivo = 1;
+  Mis_Mensaje("No es esa...");
+  m_buscando = 0;
+  Mover_Eje(dir, -(float)RETROCESO_PELOTA_CM, VEL_MISION, 0);
+  m_buscando = 1;
+  m_ignorar_hasta = HAL_GetTick() + 1500;
+  Mis_Mensaje(m_texto);
+  return 2;
+}
+
+/* Cuánto ha avanzado el carro en la dirección dir */
+static float Coord_Eje(uint8_t dir)
+{
+  switch (dir & 3)
+  {
+    case 0:  return  pos_y;
+    case 1:  return  pos_x;
+    case 2:  return -pos_y;
+    default: return -pos_x;
+  }
+}
+
+/* Recorre "cm" en la dirección dir buscando la pelota. Si frena por una
+   falsa alarma, sigue hasta completar el tramo.
+   Devuelve 1 si la agarró, 2 si esquivó otra, 0 si terminó el tramo.  */
+static uint8_t Recorrer(uint8_t dir, float cm)
+{
+  float meta = Coord_Eje(dir) + cm;
+
+  for (uint8_t i = 0; i < 12; i++)
+  {
+    float   falta = meta - Coord_Eje(dir);
+    uint8_t r;
+
+    if (falta <= 1.0f) break;
+    Mover_Eje(dir, falta, VEL_ZIGZAG, PARED_CM);
+    r = Mis_Atender_Pelota(dir);
+    if ((r == 1) || (r == 2)) return r;
+    if (r == 0) break;                 /* Terminó o paró por una pared */
+  }
+  return 0;
+}
+
+static void Mision(void)
+{
+  uint8_t  agarrada = 0;
+  char    *q;
+
+  /* ---------- 0) Preparar ---------- */
+  HAL_GPIO_WritePin(STBY_PORT, STBY_PIN, GPIO_PIN_SET);
+  color_pelota = COLOR_OBJETIVO;
+  estado_carro = "buscar_pelota";
+  Brazos_Abrir();
+
+  if (!imu_ok)
+  {
+    Mis_Mensaje("IMU no responde");
+    while (1) Mis_Fondo();
+  }
+
+  Mis_Mensaje("Calibrando IMU...");
+  Pantalla_Actualizar();
+  IMU_Calibrar();                            /* El carro debe estar quieto */
+  Mis_Esperar(500);
+
+  /* Comprobar el IMU: girar un poquito a la izquierda. El ángulo debe
+     SUBIR. Si baja, se corrige el signo solo; si no cambia, el IMU no
+     está midiendo y no tiene sentido seguir.                           */
+  Mis_Mensaje("Probando IMU...");
+  {
+    float    a0 = imu_angulo;
+    float    delta;
+    uint32_t t0 = HAL_GetTick();
+
+    Mis_Mover('L', VEL_GIRO);
+    while ((HAL_GetTick() - t0) < 350) Mis_Fondo();
+    Mis_Mover('S', 0);
+    Mis_Esperar(300);
+
+    delta = imu_angulo - a0;
+    if (delta <= -4.0f)
+    {
+      imu_signo  = -imu_signo;               /* Estaba al revés */
+      imu_angulo = a0 - delta;
+    }
+    else if (delta < 4.0f)
+    {
+      Mis_Mensaje("IMU no mide giro");
+      while (1) Mis_Fondo();
+    }
+    Girar_A(0.0f);                           /* Volver a mirar al frente */
+  }
+
+  q = m_texto;
+  q = Agregar_Texto(q, "Busco ");
+  q = Agregar_Texto(q, COLOR_OBJETIVO);
+  q = Agregar_Texto(q, "...");
+  *q = '\0';
+
+  /* ---------- 1) Recorrer la zona en zig-zag con el embudo ----------
+     Carriles de ida (hacia el frente) y vuelta (hacia el inicio), de
+     izquierda a derecha. Si el sensor de color ve el color pedido, se
+     detiene, lo confirma y cierra los brazos. Si ve otra pelota, se
+     echa atrás y pasa al siguiente carril para no arrastrarla.         */
+  m_buscando = 1;
+  Mis_Mensaje(m_texto);
+
+  /* Ir al comienzo de la zona y al carril de más a la izquierda */
+  if (ZONA_INICIO_CM > 0)
+  {
+    agarrada = (Recorrer(0, (float)ZONA_INICIO_CM) == 1);
+  }
+  /* Carriles en este orden: centro, izquierda, derecha, más a la
+     izquierda, más a la derecha... Así primero va DERECHO al frente.
+     Cada carril se recorre de ida (al frente) o de vuelta (al inicio). */
+  {
+    uint8_t  ida     = 1;                     /* 1 = hacia el frente */
+    uint8_t  n       = 0;
+    float    y_lejos = (float)(ZONA_INICIO_CM + ZONA_LARGO_CM);
+    float    y_cerca = (float)ZONA_INICIO_CM;
+    float    mitad   = (float)ZONA_ANCHO_CM / 2.0f;
+    /* Carriles por lado para cubrir hasta el borde, repartidos parejos
+       (cada carril cubre ±CARRIL_CM/2 con el embudo)                   */
+    uint8_t  lados   = 0;
+    float    paso    = 0.0f;
+
+    while (((float)lados * (float)CARRIL_CM + (float)CARRIL_CM / 2.0f) < mitad) lados++;
+    if (lados > 0) paso = mitad / (float)lados;
+
+    while (!agarrada)
+    {
+      int16_t k      = (n == 0) ? 0 : ((n & 1) ? (int16_t)((n + 1) / 2) : -(int16_t)(n / 2));
+      float   x_meta = (float)k * paso;
+      float   dx, falta;
+
+      if ((k > (int16_t)lados) || (k < -(int16_t)lados)) break;   /* Zona revisada */
+      n++;
+
+      /* Ir de lado hasta el carril */
+      dx = x_meta - pos_x;
+      if (dx > 1.0f)       agarrada = (Recorrer(1, dx) == 1);
+      else if (dx < -1.0f) agarrada = (Recorrer(3, -dx) == 1);
+      if (agarrada) break;
+      m_esquivo = 0;
+
+      /* Recorrer el carril hasta el final (o hasta ver una pelota) */
+      falta = ida ? (y_lejos - pos_y) : (pos_y - y_cerca);
+      if (falta > 1.0f)
+      {
+        agarrada = (Recorrer(ida ? 0 : 2, falta) == 1);
+        if (agarrada) break;
+      }
+
+      /* Normalmente se cambia de sentido en cada carril. Si se acaba de
+         esquivar otra pelota, se sigue en el MISMO sentido.             */
+      if (m_esquivo) m_esquivo = 0;
+      else           ida = (uint8_t)!ida;
+    }
+  }
+
+  m_buscando = 0;
+  m_vio      = 0;
+
+  if (!agarrada)
+  {
+    Mis_Mensaje("No la encontre :(");
+    Mis_Mover('S', 0);
+    while (1) Mis_Fondo();
+  }
+
+  rgb_parpadeo = 1;                          /* LED: "la tengo" */
+
+  /* ---------- 2) Ir hacia la derecha hasta el muro ---------- */
+  Mis_Mensaje("Voy al tunel...");
+  {
+    float base = Rumbo_Cercano((float)TUNEL_RUMBO);
+    float hecho;
+    uint8_t listo = 0;
+
+    Girar_A(base);
+    hecho = Avanzar((float)TUNEL_MAX_CM, VEL_MISION, base, TUNEL_ACERCAR_CM);
+    if (hecho >= (float)TUNEL_MAX_CM - 2.0f) listo = 2;   /* No vio muro: ya pasó */
+
+    /* ---------- 3) Encontrar el hueco y ponerse frente a él ---------- */
+    Mis_Mensaje("Busco el hueco...");
+    for (uint8_t intento = 0; (intento < 6) && !listo; intento++)
+    {
+      float d0, lat;
+
+      base = Rumbo_Cercano((float)TUNEL_RUMBO);
+      Girar_A(base);
+      d0 = Distancia_Frente();
+
+      /* Al frente ya está libre: está frente al hueco */
+      if (d0 >= (float)(TUNEL_ACERCAR_CM + TUNEL_MARGEN_CM)) { listo = 1; break; }
+
+      if (Buscar_Hueco(base, d0, &lat))
+      {
+        /* Correrse de lado (paralelo al muro) hasta quedar al frente */
+        if (lat > 2.0f)
+        {
+          Girar_A(base + 90.0f);
+          Avanzar(lat, VEL_MISION, base + 90.0f, PARED_CM);
+        }
+        else if (lat < -2.0f)
+        {
+          Girar_A(base - 90.0f);
+          Avanzar(-lat, VEL_MISION, base - 90.0f, PARED_CM);
+        }
+      }
+      else
+      {
+        /* No se ve el hueco: correrse a lo largo del muro, primero a la
+           izquierda, luego a la derecha, cada vez más lejos             */
+        float tramo = 30.0f * (float)(intento + 1);
+        float r2    = (intento & 1U) ? (base - 90.0f) : (base + 90.0f);
+        Girar_A(r2);
+        Avanzar(tramo, VEL_MISION, r2, PARED_CM);
+      }
+    }
+
+    /* ---------- 4) Cruzar el túnel ---------- */
+    if (listo != 2)
+    {
+      Mis_Mensaje("Cruzando!");
+      base = Rumbo_Cercano((float)TUNEL_RUMBO);
+      Girar_A(base);
+      Avanzar((float)(TUNEL_ACERCAR_CM + TUNEL_LARGO_CM), VEL_MISION, base, 6);
+    }
+
+    /* ---------- 5) Buscar la canasta y soltar la pelota ---------- */
+    Mis_Mensaje("Busco la canasta");
+    {
+      float rc = base;
+#if (CANASTA == 1)
+      rc = base + (float)CANASTA_ANGULO;
+#elif (CANASTA == 2)
+      rc = base - (float)CANASTA_ANGULO;
+#else
+      Barrido(base + (float)CANASTA_BARRIDO, base - (float)CANASTA_BARRIDO);
+      if (!Objeto_Cercano(&rc)) rc = base;
+#endif
+      Mis_Mensaje("Entregando...");
+      Girar_A(rc);
+      Avanzar((float)CANASTA_MAX_CM, VEL_MISION, rc, ENTREGA_PARAR_CM);
+
+      Brazos_Abrir();                        /* Soltar la pelota */
+      rgb_parpadeo = 0;
+      Mis_Esperar(1200);
+      Avanzar(-15.0f, VEL_MISION, rc, 0);
+    }
+  }
+
+  /* ---------- 6) ¡Listo! ---------- */
+  Mis_Mover('S', 0);
+  HAL_GPIO_WritePin(STBY_PORT, STBY_PIN, GPIO_PIN_RESET);
+  Mis_Mensaje("Mision completa!");
+  mision_terminada = 1;
+  while (1) Mis_Fondo();
+}
+
+#endif /* MODO == 11 */
 
 /* =====================================================================
    LÓGICA DE MOVIMIENTO
@@ -2340,11 +4398,11 @@ static void Pausar_Por_Obstaculo(Sentido sA, Sentido sB)
 
   do
   {
-    HAL_GPIO_TogglePin(LED_PORT, LED_PIN);
+    LED_CAMBIAR();
     Pantalla_Actualizar();
     for (uint32_t i = 0; i < PERIODO_MEDICION_MS; i += 5)
     {
-      WiFi_Tarea();
+      Tareas_Fondo();
       HAL_Delay(5);
     }
     d = Medir_Distancia_cm();
@@ -2430,7 +4488,7 @@ static void Ejecutar_Tramo(Sentido sA, Sentido sB, float pulsos,
     if (!fin_B && ((ahora - t_mov_B) > TIMEOUT_ATASCO_MS)) Falla(2);
 
     Ajustar_Velocidades(vel, objA, objB);
-    WiFi_Tarea();
+    Tareas_Fondo();
     HAL_Delay(5);
   }
 
@@ -2493,8 +4551,11 @@ int main(void)
 
   /* USER CODE BEGIN 2 */
 
-  __HAL_TIM_SET_COUNTER(&htim2, 0);
-  HAL_TIM_Base_Start(&htim2);
+  Brazos_Iniciar();                    /* PWM de los servos (TIM2) */
+  RGB_Iniciar();                       /* LED RGB (interrupción TIM1) */
+#if (MODO == 11)
+  RGB_Color(COLOR_OBJETIVO);           /* El color de la pelota a buscar */
+#endif
 
   HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);
   HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_2);
@@ -2506,8 +4567,14 @@ int main(void)
 
   ADC_Iniciar();
   OLED_Iniciar();
-#if (MODO == 0) || (MODO == 3) || (MODO == 4) || (MODO == 6) || (MODO == 7)
+#if (MODO == 0) || (MODO == 3) || (MODO == 4) || (MODO == 6) || (MODO == 7) || (MODO == 9) || (MODO == 11)
   WiFi_Iniciar();
+#endif
+#if (MODO == 0) || (MODO == 3) || (MODO == 4) || (MODO == 6) || (MODO == 8) || (MODO == 9) || (MODO == 11)
+  Color_Iniciar();
+#endif
+#if USA_IMU
+  IMU_Iniciar();
 #endif
   Pantalla_Saludo("Hola!");
   HAL_Delay(1200);
@@ -2521,11 +4588,230 @@ int main(void)
   while (1)
   {
     Pantalla_Actualizar();
-    HAL_GPIO_TogglePin(LED_PORT, LED_PIN);
+    LED_CAMBIAR();
     for (uint32_t i = 0; i < PERIODO_PANTALLA_MS; i += 5)
     {
-      WiFi_Tarea();
+      Tareas_Fondo();
       HAL_Delay(5);
+    }
+  }
+
+#endif
+
+#if (MODO == 11)
+  Mision();               /* No regresa */
+#endif
+
+#if (MODO == 12)
+
+  /* ---------------- PROBAR IMU (sin mover las ruedas) ---------------- */
+  {
+    char     linea[32];
+    char    *p;
+    uint32_t t_pant = 0;
+    int32_t  ang;
+
+    Pantalla_Texto(0, "PRUEBA IMU");
+    Pantalla_Texto(1, imu_ok ? "Calibrando..." : "IMU no responde");
+    if (imu_ok) IMU_Calibrar();             /* Quieto unos segundos */
+
+    while (1)
+    {
+      Tareas_Fondo();
+
+      if ((HAL_GetTick() - t_pant) >= 200)
+      {
+        t_pant = HAL_GetTick();
+
+        p = linea;
+        p = Agregar_Texto(p, imu_ok ? "IMU OK  id:" : "IMU NO  id:");
+        p = Agregar_Numero(p, imu_id);
+        *p = '\0';
+        Pantalla_Texto(0, linea);
+
+        ang = (int32_t)(imu_angulo + ((imu_angulo >= 0.0f) ? 0.5f : -0.5f));
+        p = linea;
+        p = Agregar_Texto(p, "Angulo: ");
+        if (ang < 0) { *p++ = '-'; ang = -ang; }
+        p = Agregar_Numero(p, (uint32_t)ang);
+        *p = '\0';
+        Pantalla_Texto(1, linea);
+
+        Pantalla_Texto(2, "Izq: sube  Der: baja");
+      }
+
+      HAL_Delay(2);
+    }
+  }
+
+#endif
+
+#if (MODO == 10)
+
+  /* ---------------- PROBAR BRAZOS (sin mover las ruedas) -------------
+     BRAZOS_PRUEBA 1: BARRIDO. Mueve un brazo a la vez de 0 a 180 grados,
+                      de 10 en 10, y muestra el ángulo en la pantalla.
+                      Anota el número donde el brazo queda ABIERTO y
+                      donde queda CERRADO.
+     BRAZOS_PRUEBA 0: abre y cierra cada 3 s con los ángulos que pusiste
+                      en BRAZO_IZQ_* y BRAZO_DER_* (para verificar).      */
+  {
+    char     linea[32];
+    char    *p;
+    uint32_t t_cambio = HAL_GetTick();
+    uint32_t t_pant   = 0;
+#if (BRAZOS_PRUEBA == 1)
+    uint8_t  brazo  = 0;          /* 0 = izquierdo, 1 = derecho */
+    int16_t  angulo = 0;
+    int16_t  paso   = 10;
+
+    brazo_izq_meta = BRAZO_IZQ_ABIERTO;   /* El otro brazo queda quieto */
+    brazo_der_meta = BRAZO_DER_ABIERTO;
+    brazo_izq_meta = 0;
+#endif
+
+    while (1)
+    {
+#if (BRAZOS_PRUEBA == 1)
+      if ((HAL_GetTick() - t_cambio) >= BARRIDO_PAUSA_MS)
+      {
+        t_cambio = HAL_GetTick();
+        angulo += paso;
+        if (angulo > 180) { angulo = 180; paso = -10; }
+        if (angulo < 0)
+        {
+          /* Terminó ida y vuelta: pasar al otro brazo */
+          angulo = 0; paso = 10;
+          if (brazo == 0) brazo_izq_meta = BRAZO_IZQ_ABIERTO;
+          else            brazo_der_meta = BRAZO_DER_ABIERTO;
+          brazo = (uint8_t)!brazo;
+        }
+        if (brazo == 0) brazo_izq_meta = angulo;
+        else            brazo_der_meta = angulo;
+      }
+#elif (BRAZOS_PRUEBA == 0)
+      if ((HAL_GetTick() - t_cambio) >= 3000)
+      {
+        t_cambio = HAL_GetTick();
+        if (brazos_cerrados) Brazos_Abrir(); else Brazos_Cerrar();
+      }
+#endif
+
+      Tareas_Fondo();
+
+      if ((HAL_GetTick() - t_pant) >= 200)
+      {
+        t_pant = HAL_GetTick();
+
+#if (BRAZOS_PRUEBA == 1)
+        Pantalla_Texto(0, "BARRIDO BRAZOS");
+        Pantalla_Texto(1, brazo == 0 ? "Moviendo: IZQ" : "Moviendo: DER");
+        p = linea;
+        p = Agregar_Texto(p, "Angulo: ");
+        p = Agregar_Numero(p, (uint32_t)angulo);
+        *p = '\0';
+        Pantalla_Texto(2, linea);
+#elif (BRAZOS_PRUEBA == 2)
+        (void)t_cambio;
+        Pantalla_Texto(0, "MONTAR CUCHARAS");
+        Pantalla_Texto(1, "Servos en ABIERTO");
+        Pantalla_Texto(2, "Pon el embudo ya");
+#else
+        Pantalla_Texto(0, "PRUEBA BRAZOS");
+        Pantalla_Texto(1, brazos_cerrados ? "Cerrando..." : "Abriendo...");
+#endif
+        p = linea;
+        p = Agregar_Texto(p, "Izq:");
+        p = Agregar_Numero(p, (uint32_t)brazo_izq);
+        p = Agregar_Texto(p, " Der:");
+        p = Agregar_Numero(p, (uint32_t)brazo_der);
+        *p = '\0';
+        Pantalla_Texto(3, linea);
+      }
+
+      HAL_Delay(5);
+    }
+  }
+
+#endif
+
+#if (MODO == 8)
+
+  /* ------------- CALIBRAR SENSOR DE COLOR (sin motores) ------------- */
+  {
+    char     linea[32];
+    char    *p;
+    uint32_t t_pant = 0;
+
+    while (1)
+    {
+      Color_Tarea();
+
+      if ((HAL_GetTick() - t_pant) >= 300)
+      {
+        t_pant = HAL_GetTick();
+        LED_CAMBIAR();
+
+        p = linea;
+        p = Agregar_Texto(p, "R:");
+        p = Agregar_Numero(p, color_crudo[0]);
+        p = Agregar_Texto(p, " G:");
+        p = Agregar_Numero(p, color_crudo[1]);
+        *p = '\0';
+        Pantalla_Texto(0, linea);
+
+        p = linea;
+        p = Agregar_Texto(p, "B:");
+        p = Agregar_Numero(p, color_crudo[2]);
+        p = Agregar_Texto(p, " Luz:");
+        p = Agregar_Numero(p, color_crudo[3]);
+        *p = '\0';
+        Pantalla_Texto(1, linea);
+
+        p = linea;
+        p = Agregar_Texto(p, "=> ");
+        p = Agregar_Texto(p, color_pelota);
+        *p = '\0';
+        Pantalla_Texto(2, linea);
+        RGB_Color(color_pelota);           /* El LED muestra lo que ve */
+
+        /* DIAGNÓSTICO: lee PA11 directamente durante 5 ms.
+           P = cambios de nivel vistos en el pin
+           I = pulsos que contó la interrupción en ese mismo tiempo
+           Si P = 0, la señal no llega al pin; dice si está fijo
+           en ALTO o en BAJO.                                        */
+        {
+          uint32_t cambios = 0;
+          uint32_t nivel   = GPIOA->IDR & COLOR_OUT_PIN;
+          uint32_t n;
+          uint32_t int0    = color_pulsos;
+          uint32_t t0      = Micros();
+
+          while ((Micros() - t0) < 5000)
+          {
+            n = GPIOA->IDR & COLOR_OUT_PIN;
+            if (n != nivel)
+            {
+              cambios++;
+              nivel = n;
+            }
+          }
+
+          p = linea;
+          p = Agregar_Texto(p, "P:");
+          p = Agregar_Numero(p, cambios);
+          p = Agregar_Texto(p, " I:");
+          p = Agregar_Numero(p, color_pulsos - int0);
+          if (cambios == 0)
+          {
+            p = Agregar_Texto(p, nivel ? " ALTO" : " BAJO");
+          }
+          *p = '\0';
+          Pantalla_Texto(3, linea);
+        }
+      }
+
+      HAL_Delay(2);
     }
   }
 
@@ -2542,12 +4828,12 @@ int main(void)
 
     while (1)
     {
-      WiFi_Tarea();
+      Tareas_Fondo();
 
       if ((HAL_GetTick() - t_pant) >= PERIODO_PANTALLA_MS)
       {
         t_pant = HAL_GetTick();
-        HAL_GPIO_TogglePin(LED_PORT, LED_PIN);
+        LED_CAMBIAR();
 
         Pantalla_Texto(0, wifi_texto);
 
@@ -2650,6 +4936,10 @@ int main(void)
   Modo_Bluetooth();       /* No regresa */
 #endif
 
+#if (MODO == 9)
+  Modo_Buscar();          /* No regresa */
+#endif
+
   HAL_GPIO_WritePin(STBY_PORT, STBY_PIN, GPIO_PIN_SET);
 
 #if (MODO == 1)
@@ -2672,7 +4962,7 @@ int main(void)
     Pantalla_Actualizar();
     for (uint32_t i = 0; i < PERIODO_PANTALLA_MS; i += 5)
     {
-      WiFi_Tarea();
+      Tareas_Fondo();
       HAL_Delay(5);
     }
   }
@@ -2719,13 +5009,13 @@ int main(void)
   {
     /* Recorrido terminado: LED parpadea, la pantalla sigue actualizando
        y se siguen enviando los datos por WiFi                          */
-    HAL_GPIO_TogglePin(LED_PORT, LED_PIN);
+    LED_CAMBIAR();
     for (uint32_t i = 0; i < 500; i += PERIODO_PANTALLA_MS)
     {
       Pantalla_Actualizar();
       for (uint32_t k = 0; k < PERIODO_PANTALLA_MS; k += 5)
       {
-        WiFi_Tarea();
+        Tareas_Fondo();
         HAL_Delay(5);
       }
     }
@@ -2775,29 +5065,25 @@ void SystemClock_Config(void)
 
 
 /**
-  * @brief TIM2: contador de 1 us (72 MHz / 72)
+  * @brief TIM2: PWM de 50 Hz para los servos de los brazos
+  *        CH1 -> PA15 (brazo izquierdo), CH2 -> PB3 (brazo derecho)
   */
 static void MX_TIM2_Init(void)
 {
-  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
   TIM_MasterConfigTypeDef sMasterConfig = {0};
+  TIM_OC_InitTypeDef      sConfigOC     = {0};
 
   __HAL_RCC_TIM2_CLK_ENABLE();
 
+  /* 72 MHz / 72 = 1 MHz (1 us por cuenta). 20000 cuentas = 20 ms = 50 Hz */
   htim2.Instance = TIM2;
   htim2.Init.Prescaler = 71;
   htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim2.Init.Period = TIM2_PERIODO - 1;
+  htim2.Init.Period = SERVO_PERIODO_US - 1;
   htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
-  htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_ENABLE;
 
-  if (HAL_TIM_Base_Init(&htim2) != HAL_OK)
-  {
-    Error_Handler();
-  }
-
-  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
-  if (HAL_TIM_ConfigClockSource(&htim2, &sClockSourceConfig) != HAL_OK)
+  if (HAL_TIM_PWM_Init(&htim2) != HAL_OK)
   {
     Error_Handler();
   }
@@ -2805,6 +5091,21 @@ static void MX_TIM2_Init(void)
   sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
   sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
   if (HAL_TIMEx_MasterConfigSynchronization(&htim2, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  sConfigOC.OCMode = TIM_OCMODE_PWM1;
+  sConfigOC.Pulse = 1500;
+  sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
+  sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
+
+  if (HAL_TIM_PWM_ConfigChannel(&htim2, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  if (HAL_TIM_PWM_ConfigChannel(&htim2, &sConfigOC, TIM_CHANNEL_2) != HAL_OK)
   {
     Error_Handler();
   }
@@ -2873,6 +5174,7 @@ static void MX_GPIO_Init(void)
   /* Niveles iniciales */
   HAL_GPIO_WritePin(GPIOA, TRIG_PIN | BIN1_PIN | BIN2_PIN, GPIO_PIN_RESET);
   HAL_GPIO_WritePin(GPIOB, AIN1_PIN | AIN2_PIN, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOB, COLOR_S2_PIN | COLOR_S3_PIN, GPIO_PIN_RESET);
   HAL_GPIO_WritePin(STBY_PORT, STBY_PIN, GPIO_PIN_RESET);
   HAL_GPIO_WritePin(OLED_PORT, OLED_CLK | OLED_MOSI | OLED_DC, GPIO_PIN_RESET);
   HAL_GPIO_WritePin(OLED_PORT, OLED_CS | OLED_RES, GPIO_PIN_SET);
@@ -2891,8 +5193,8 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
-  /* PB10 AIN1, PB11 AIN2 */
-  GPIO_InitStruct.Pin = AIN1_PIN | AIN2_PIN;
+  /* PB10 AIN1, PB11 AIN2, PB9 S2 y PB5 S3 del sensor de color */
+  GPIO_InitStruct.Pin = AIN1_PIN | AIN2_PIN | COLOR_S2_PIN | COLOR_S3_PIN;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /* PA8 -> STBY */
@@ -2914,6 +5216,17 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_MEDIUM;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+  /* Servos: PA15 y PB3 son pines de JTAG. Se apaga el JTAG (el ST-Link
+     sigue funcionando por SWD) y se pasan los canales 1 y 2 del TIM2
+     a esos pines (remapeo parcial 1).                                  */
+  __HAL_AFIO_REMAP_SWJ_NOJTAG();
+  __HAL_AFIO_REMAP_TIM2_PARTIAL_1();
+
+  GPIO_InitStruct.Pin = SERVO_IZQ_PIN;               /* PA15 -> TIM2_CH1 */
+  HAL_GPIO_Init(SERVO_IZQ_PORT, &GPIO_InitStruct);
+  GPIO_InitStruct.Pin = SERVO_DER_PIN;               /* PB3  -> TIM2_CH2 */
+  HAL_GPIO_Init(SERVO_DER_PORT, &GPIO_InitStruct);
 
   /* PB0 -> Batería, PB1 -> LM35 (analógicas) */
   GPIO_InitStruct.Pin = BAT_PIN | LM35_PIN;
@@ -2959,7 +5272,7 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
     ultimo_A_us = ahora;
 
     cuenta_A++;
-    if (led_encoder == 1) HAL_GPIO_TogglePin(LED_PORT, LED_PIN);
+    if (led_encoder == 1) LED_CAMBIAR();
 
     if (tramo_activo && !fin_A && (cuenta_A >= objetivo_A))
     {
@@ -2973,7 +5286,7 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
     ultimo_B_us = ahora;
 
     cuenta_B++;
-    if (led_encoder == 2) HAL_GPIO_TogglePin(LED_PORT, LED_PIN);
+    if (led_encoder == 2) LED_CAMBIAR();
 
     if (tramo_activo && !fin_B && (cuenta_B >= objetivo_B))
     {
@@ -2981,6 +5294,48 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
       fin_B = 1;
     }
   }
+}
+
+/* =====================================================================
+   INTERRUPCIÓN DEL SENSOR DE COLOR (PA11 -> EXTI11)
+   Cada pulso del sensor suma 1. Es muy corta para no quitarle tiempo
+   al resto del programa.
+   Si CubeMX genera este handler en stm32f1xx_it.c, BORRA este de aquí.
+   ===================================================================== */
+
+void EXTI15_10_IRQHandler(void)
+{
+  if (EXTI->PR & COLOR_OUT_PIN)
+  {
+    EXTI->PR = COLOR_OUT_PIN;          /* Limpiar la bandera */
+    color_pulsos++;
+  }
+}
+
+/* =====================================================================
+   INTERRUPCIÓN DEL TIM1 (cada 1 ms): PWM por software del LED RGB
+   ===================================================================== */
+
+void TIM1_UP_IRQHandler(void)
+{
+  static uint8_t  paso = 0;
+  static uint16_t ms   = 0;
+  uint32_t encender = 0;
+  uint32_t apagar   = 0;
+  uint8_t  visible  = 1;
+
+  TIM1->SR = 0;                          /* Limpiar la bandera */
+
+  if (++paso >= 10) paso = 0;
+  if (++ms >= 600)  ms = 0;
+  if (rgb_parpadeo && (ms >= 300)) visible = 0;
+
+  if (visible && (paso < rgb_r)) encender |= RGB_R_PIN; else apagar |= RGB_R_PIN;
+  if (visible && (paso < rgb_g)) encender |= RGB_G_PIN; else apagar |= RGB_G_PIN;
+  if (visible && (paso < rgb_b)) encender |= RGB_B_PIN; else apagar |= RGB_B_PIN;
+
+  /* Ánodo común: BAJO = encendido */
+  RGB_PORT->BSRR = apagar | (encender << 16);
 }
 
 /* =====================================================================
